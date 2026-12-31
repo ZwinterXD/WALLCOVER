@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.3, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.4, gw)
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -37,6 +37,7 @@ static void (*FontPrint)(float, float, uint16_t*);
 static void (*ToGxt)(const char*, uint16_t*);
 
 static bool ready = false, inCover = false, nearWall = false, animOn = false;
+static volatile bool tapped = false;
 static int btnFinger = -1;
 static CVector spot;
 static float heading = 0;
@@ -44,6 +45,11 @@ static float heading = 0;
 static void Log(const char* text, const char* mode) {
     FILE* f = fopen("/sdcard/Android/data/com.rockstargames.gtasa/files/wallcover.txt", mode);
     if (f) { fprintf(f, "%s\n", text); fclose(f); }
+}
+
+static void Step(const char* s) {
+    static int n = 0;
+    if (n < 14) { Log(s, "a"); n++; }
 }
 
 static CVector* Position(void* e) {
@@ -122,13 +128,22 @@ static void Label(const char* text) {
 
 DECL_HOOKv(HudDraw) {
     HudDraw();
+    Step("1 masuk");
     void* ped = FindPlayerPed ? FindPlayerPed(-1) : nullptr;
     bool driving = FindPlayerVehicle && FindPlayerVehicle(-1, false);
 
     if (ready && ped && !driving) {
+        Step("2 ped ok");
         CVector* pos = Position(ped);
         CVector s; float h;
+        Step("3 posisi ok");
         nearWall = FindWall(*pos, s, h);
+        Step("4 wall ok");
+        if (tapped) {
+            tapped = false;
+            if (inCover) { inCover = false; StopLean(ped); }
+            else if (nearWall) inCover = FindWall(*pos, spot, heading);
+        }
         if (inCover) {
             float dx = pos->x - spot.x, dy = pos->y - spot.y;
             bool aiming = GetPad && GetTarget && GetTarget(GetPad(0));
@@ -138,6 +153,7 @@ DECL_HOOKv(HudDraw) {
         }
     } else {
         inCover = nearWall = animOn = false;
+        tapped = false;
     }
 
     CRGBA color = !ready ? CRGBA{ 220, 40, 40, 220 }
@@ -145,18 +161,19 @@ DECL_HOOKv(HudDraw) {
                 : nearWall ? CRGBA{ 0, 0, 0, 220 }
                            : CRGBA{ 0, 0, 0, 130 };
     CRect b = Button();
+    Step("5 rect");
     DrawRect(b, color);
+    Step("6 label");
     Label(inCover ? "KELUAR" : "WALLCOVER");
+    Step("7 selesai");
 }
 
 DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
     if (type == 2 && ready && rs) {
         CRect b = Button();
-        void* ped = FindPlayerPed(-1);
-        if (ped && x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
+        if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
             btnFinger = finger;
-            if (inCover) { inCover = false; StopLean(ped); }
-            else if (nearWall) inCover = FindWall(*Position(ped), spot, heading);
+            tapped = true;
             return;
         }
     }
@@ -176,7 +193,8 @@ static void* Sym(void* lib, const char* name) {
 #define LOAD(var, name) *(void**)&var = Sym(lib, name)
 
 extern "C" void OnModLoad() {
-    Log("loaded 0.3", "w");
+    Log("loaded 0.4", "w");
+    Log(sizeof(void*) == 8 ? "64-bit" : "32-bit", "a");
     void* lib = aml->GetLibHandle("libGTASA.so");
     if (!lib) { Log("lib tidak ketemu", "a"); return; }
 
