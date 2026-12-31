@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.1, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.2, gw)
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -11,6 +11,7 @@ struct CRGBA { uint8_t r, g, b, a; };
 struct RsGlobalT { const char* name; int w, h; };
 struct ColPoint { CVector point; float pad; CVector normal; uint8_t rest[64]; };
 
+// fungsi utama
 static void (*DrawRect)(const CRect&, const CRGBA&);
 static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
@@ -21,7 +22,24 @@ static void* (*GetPad)(int);
 static int (*GetTarget)(void*);
 static RsGlobalT* rs;
 
-static bool inCover = false, nearWall = false;
+// animasi (opsional)
+static void* (*GetBlock)(const char*);
+static int (*GetBlockIndex)(const char*);
+static void (*RequestModel)(int, int);
+static void (*LoadModels)(bool);
+static void* (*GetAnim)(const char*, const void*);
+static void* (*BlendHier)(void*, void*, int, float);
+static void* (*BlendId)(void*, int, unsigned int, float);
+
+// tulisan (opsional)
+static void (*FontScale)(float);
+static void (*FontColor)(CRGBA);
+static void (*FontStyle)(uint8_t);
+static void (*FontAlign)(uint8_t);
+static void (*FontPrint)(float, float, uint16_t*);
+static void (*ToGxt)(const char*, uint16_t*);
+
+static bool inCover = false, nearWall = false, animOn = false;
 static int btnFinger = -1;
 static CVector spot;
 static float heading = 0;
@@ -31,19 +49,18 @@ static void Log(const char* text, const char* mode) {
     if (f) { fprintf(f, "%s\n", text); fclose(f); }
 }
 
-// posisi entity (layout GTA SA 32-bit)
 static CVector* Position(void* e) {
     uint8_t* base = (uint8_t*)e;
     uint8_t* matrix = *(uint8_t**)(base + 0x14);
     return matrix ? (CVector*)(matrix + 0x30) : (CVector*)(base + 0x04);
 }
 
+// tombol di kiri atas, sebelah kanan radar
 static CRect Button() {
     float w = (float)rs->w, h = (float)rs->h;
-    return { w * 0.62f, h * 0.36f, w * 0.62f + h * 0.13f, h * 0.49f };
+    return { w * 0.22f, h * 0.04f, w * 0.22f + h * 0.28f, h * 0.14f };
 }
 
-// cari tembok terdekat di 8 arah
 static bool FindWall(const CVector& p, CVector& outSpot, float& outHeading) {
     float best = 99.0f;
     for (int i = 0; i < 8; i++) {
@@ -51,28 +68,69 @@ static bool FindWall(const CVector& p, CVector& outSpot, float& outHeading) {
         CVector end = { p.x + cosf(a) * 1.2f, p.y + sinf(a) * 1.2f, p.z };
         ColPoint cp; void* ent = nullptr;
         if (!LineOfSight(p, end, cp, ent, true, false, false, true, false, false, false, false)) continue;
-        if (fabsf(cp.normal.z) > 0.3f) continue;  // bukan tembok tegak
+        if (fabsf(cp.normal.z) > 0.3f) continue;
         float dx = cp.point.x - p.x, dy = cp.point.y - p.y;
         float d = sqrtf(dx * dx + dy * dy);
         if (d >= best) continue;
         best = d;
         outSpot = { cp.point.x + cp.normal.x * 0.35f, cp.point.y + cp.normal.y * 0.35f, p.z };
-        outHeading = atan2f(-cp.normal.x, cp.normal.y);  // punggung ke tembok
+        outHeading = atan2f(-cp.normal.x, cp.normal.y);
     }
     return best < 99.0f;
 }
 
 static void Face(void* ped, float h) {
-    // rotasi CPed 32-bit v2.00: current 0x560, target 0x564
     *(float*)((uint8_t*)ped + 0x560) = h;
     *(float*)((uint8_t*)ped + 0x564) = h;
     SetHeading(ped, h);
 }
 
+static void PlayLean(void* ped) {
+    if (!GetBlock || !GetBlockIndex || !RequestModel || !LoadModels || !GetAnim || !BlendHier) return;
+    uint8_t* block = (uint8_t*)GetBlock("gangs");
+    if (!block) return;
+    if (!block[0x10]) {                       // belum dimuat
+        int index = GetBlockIndex("gangs");
+        if (index < 0) return;
+        RequestModel(25255 + index, 8);
+        LoadModels(false);
+        if (!block[0x10]) return;
+    }
+    void* anim = GetAnim("leanIDLE", block);
+    void* clump = *(void**)((uint8_t*)ped + 0x18);
+    if (!anim || !clump) return;
+    BlendHier(clump, anim, 2, 4.0f);          // 2 = loop
+    animOn = true;
+}
+
+static void StopLean(void* ped) {
+    if (!animOn) return;
+    animOn = false;
+    if (!ped || !BlendId) return;
+    void* clump = *(void**)((uint8_t*)ped + 0x18);
+    if (clump) BlendId(clump, 0, 3, 8.0f);    // balik ke idle
+}
+
+static void Label(const char* text) {
+    if (!FontScale || !FontColor || !FontStyle || !FontAlign || !FontPrint || !ToGxt) return;
+    uint16_t gxt[32] = { 0 };
+    ToGxt(text, gxt);
+    CRect b = Button();
+    CRGBA white = { 255, 255, 255, 255 };
+    FontScale(rs->h / 900.0f);
+    FontColor(white);
+    FontStyle(1);
+    FontAlign(1);
+    FontPrint(b.left + rs->h * 0.02f, b.top + rs->h * 0.03f, gxt);
+}
+
 DECL_HOOKv(HudDraw) {
     HudDraw();
     void* ped = FindPlayerPed(-1);
-    if (!ped || FindPlayerVehicle(-1, false)) { inCover = nearWall = false; return; }
+    if (!ped || FindPlayerVehicle(-1, false)) {
+        inCover = nearWall = animOn = false;
+        return;
+    }
 
     CVector* pos = Position(ped);
     CVector s; float h;
@@ -80,36 +138,46 @@ DECL_HOOKv(HudDraw) {
 
     if (inCover) {
         float dx = pos->x - spot.x, dy = pos->y - spot.y;
-        if (dx * dx + dy * dy > 9.0f) inCover = false;   // teleport / mati
-        else if (!GetTarget(GetPad(0))) {                // lagi bidik = bebas nembak
+        if (dx * dx + dy * dy > 9.0f) {
+            inCover = false;
+            StopLean(ped);
+        } else if (GetTarget(GetPad(0))) {
+            StopLean(ped);                    // bidik, bebas nembak
+        } else {
             pos->x = spot.x;
             pos->y = spot.y;
             Face(ped, heading);
+            PlayLean(ped);
         }
     }
 
-    if (nearWall || inCover) {
-        CRGBA color = inCover ? CRGBA{ 40, 200, 90, 200 } : CRGBA{ 0, 0, 0, 150 };
-        CRect b = Button();
-        DrawRect(b, color);
-    }
+    CRGBA color = inCover ? CRGBA{ 40, 200, 90, 210 }
+                : nearWall ? CRGBA{ 0, 0, 0, 200 }
+                           : CRGBA{ 0, 0, 0, 80 };
+    CRect b = Button();
+    DrawRect(b, color);
+    Label(inCover ? "KELUAR" : "WALLCOVER");
 }
 
 // type: 1 = lepas, 2 = tekan, 3 = geser
 DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
-    if (type == 2 && (nearWall || inCover)) {
+    if (type == 2) {
         CRect b = Button();
-        if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
+        void* ped = FindPlayerPed(-1);
+        if (ped && x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
             btnFinger = finger;
-            void* ped = FindPlayerPed(-1);
-            if (inCover) inCover = false;
-            else if (ped) inCover = FindWall(*Position(ped), spot, heading);
+            if (inCover) {
+                inCover = false;
+                StopLean(ped);
+            } else if (nearWall) {
+                inCover = FindWall(*Position(ped), spot, heading);
+            }
             return;
         }
     }
-    if (finger == btnFinger) {
+    if (finger == btnFinger && type != 2) {
         if (type == 1) btnFinger = -1;
-        if (type != 2) return;
+        return;
     }
     TouchEvent(type, finger, x, y);
 }
@@ -120,19 +188,37 @@ static void* Sym(void* lib, const char* name) {
     return p;
 }
 
+#define LOAD(var, name) *(void**)&var = Sym(lib, name)
+
 extern "C" void OnModLoad() {
-    Log("loaded 0.1", "w");
+    Log("loaded 0.2", "w");
     void* lib = aml->GetLibHandle("libGTASA.so");
     if (!lib) { Log("lib tidak ketemu", "a"); return; }
 
-    *(void**)&DrawRect = Sym(lib, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
-    *(void**)&FindPlayerPed = Sym(lib, "_Z13FindPlayerPedi");
-    *(void**)&FindPlayerVehicle = Sym(lib, "_Z17FindPlayerVehicleib");
-    *(void**)&LineOfSight = Sym(lib, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
-    *(void**)&SetHeading = Sym(lib, "_ZN10CPlaceable10SetHeadingEf");
-    *(void**)&GetPad = Sym(lib, "_ZN4CPad6GetPadEi");
-    *(void**)&GetTarget = Sym(lib, "_ZN4CPad9GetTargetEv");
-    rs = (RsGlobalT*)Sym(lib, "RsGlobal");
+    LOAD(DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
+    LOAD(FindPlayerPed, "_Z13FindPlayerPedi");
+    LOAD(FindPlayerVehicle, "_Z17FindPlayerVehicleib");
+    LOAD(LineOfSight, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
+    LOAD(SetHeading, "_ZN10CPlaceable10SetHeadingEf");
+    LOAD(GetPad, "_ZN4CPad6GetPadEi");
+    LOAD(GetTarget, "_ZN4CPad9GetTargetEv");
+    LOAD(rs, "RsGlobal");
+
+    LOAD(GetBlock, "_ZN12CAnimManager17GetAnimationBlockEPKc");
+    LOAD(GetBlockIndex, "_ZN12CAnimManager22GetAnimationBlockIndexEPKc");
+    LOAD(RequestModel, "_ZN10CStreaming12RequestModelEii");
+    LOAD(LoadModels, "_ZN10CStreaming22LoadAllRequestedModelsEb");
+    LOAD(GetAnim, "_ZN12CAnimManager12GetAnimationEPKcPK10CAnimBlock");
+    LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
+    LOAD(BlendId, "_ZN12CAnimManager14BlendAnimationEP7RpClumpijf");
+
+    LOAD(FontScale, "_ZN5CFont8SetScaleEf");
+    LOAD(FontColor, "_ZN5CFont8SetColorE5CRGBA");
+    LOAD(FontStyle, "_ZN5CFont12SetFontStyleEh");
+    LOAD(FontAlign, "_ZN5CFont14SetOrientationEh");
+    LOAD(FontPrint, "_ZN5CFont11PrintStringEffPt");
+    LOAD(ToGxt, "_Z14AsciiToGxtCharPKcPt");
+
     void* hud = Sym(lib, "_ZN4CHud4DrawEv");
     void* touch = Sym(lib, "_Z14AND_TouchEventiiii");
 
