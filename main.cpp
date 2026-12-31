@@ -3,7 +3,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.8, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.9, gw)
+
+// Kalau CJ masih menghadap tembok, ganti jadi 0.0f
+#define PUTAR 3.14159f
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -29,6 +32,7 @@ static void (*LoadModels)(bool);
 static void* (*GetAnim)(const char*, const void*);
 static void* (*BlendHier)(void*, void*, int, float);
 static void* (*BlendId)(void*, int, unsigned int, float);
+static void* (*GetAssoc)(void*, const char*);
 
 static bool ready = false, inCover = false, nearWall = false, animOn = false;
 static volatile bool tapped = false;
@@ -55,12 +59,13 @@ static bool FindWall(const CVector& p, CVector& outSpot, float& outHeading) {
         ColPoint cp; void* ent = nullptr;
         if (!LineOfSight(p, end, cp, ent, true, false, false, true, false, false, false, false)) continue;
         if (fabsf(cp.normal.z) > 0.3f) continue;
-        float dx = cp.point.x - p.x, dy = cp.point.y - p.y;
+        float dx = p.x - cp.point.x, dy = p.y - cp.point.y;
         float d = sqrtf(dx * dx + dy * dy);
-        if (d >= best) continue;
+        if (d >= best || d < 0.01f) continue;
         best = d;
-        outSpot = { cp.point.x + cp.normal.x * 0.35f, cp.point.y + cp.normal.y * 0.35f, p.z };
-        outHeading = atan2f(-cp.normal.x, cp.normal.y);
+        float nx = dx / d, ny = dy / d;
+        outSpot = { cp.point.x + nx * 0.35f, cp.point.y + ny * 0.35f, p.z };
+        outHeading = atan2f(-nx, ny) + PUTAR;
     }
     return best < 99.0f;
 }
@@ -97,9 +102,15 @@ static void PlayLean(void* ped) {
 static void StopLean(void* ped) {
     if (!animOn) return;
     animOn = false;
-    if (!ped || !BlendId) return;
+    if (!ped) return;
     void* clump = *(void**)((uint8_t*)ped + 0x18);
-    if (clump) BlendId(clump, 0, 3, 8.0f);
+    if (!clump) return;
+    uint8_t* assoc = GetAssoc ? (uint8_t*)GetAssoc(clump, "leanIDLE") : nullptr;
+    if (assoc) {
+        *(float*)(assoc + 0x1C) = -8.0f;
+        *(uint16_t*)(assoc + 0x2E) |= 0x4;
+    }
+    if (BlendId) BlendId(clump, 0, 3, 8.0f);
 }
 
 DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
@@ -153,14 +164,9 @@ DECL_HOOKv(HudDraw) {
     CRect b = Button();
     DrawRect(b, color);
 
-    bool cek[2] = { WalkX != nullptr, WalkY != nullptr };
     float sz = rs->h * 0.06f;
-    for (int i = 0; i < 2; i++) {
-        float x = b.left + i * sz * 1.3f;
-        CRect k = { x, b.bottom + sz * 0.3f, x + sz, b.bottom + sz * 1.3f };
-        CRGBA c = cek[i] ? CRGBA{ 40, 200, 90, 255 } : CRGBA{ 220, 40, 40, 255 };
-        DrawRect(k, c);
-    }
+    CRect k = { b.left, b.bottom + sz * 0.3f, b.left + sz, b.bottom + sz * 1.3f };
+    DrawRect(k, GetAssoc ? CRGBA{ 40, 200, 90, 255 } : CRGBA{ 220, 40, 40, 255 });
 }
 
 #define LOAD(var, name) *(void**)&var = (void*)aml->GetSym(lib, name)
@@ -185,6 +191,7 @@ extern "C" void OnModLoad() {
     LOAD(GetAnim, "_ZN12CAnimManager12GetAnimationEPKcPK10CAnimBlock");
     LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
     LOAD(BlendId, "_ZN12CAnimManager14BlendAnimationEP7RpClumpijf");
+    LOAD(GetAssoc, "_Z28RpAnimBlendClumpGetAssociationP7RpClumpPKc");
 
     void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
     void* touch = (void*)aml->GetSym(lib, "_Z14AND_TouchEventiiii");
