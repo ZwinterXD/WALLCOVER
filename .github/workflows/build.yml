@@ -9,8 +9,9 @@ jobs:
         id: ndk
         with:
           ndk-version: r25c
+      - run: sed -i 's/^ *LOCAL_MODULE *:*=.*/LOCAL_MODULE := WallCover/' Android.mk
       - run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
       - uses: actions/upload-artifact@v4
         with:
           name: WallCover
-          path: libs/armeabi-v7a/*.so
+          path: libs/armeabi-v7a/libWallCover.so
