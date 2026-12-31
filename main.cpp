@@ -1,9 +1,8 @@
 #include <mod/amlmod.h>
 #include <math.h>
 #include <stdint.h>
-#include <stdio.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.6, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.7, gw)
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -34,11 +33,6 @@ static volatile bool tapped = false;
 static int btnFinger = -1;
 static CVector spot;
 static float heading = 0;
-
-static void Log(const char* text, const char* mode) {
-    FILE* f = fopen("/sdcard/Android/data/com.rockstargames.gtasa/files/wallcover.txt", mode);
-    if (f) { fprintf(f, "%s\n", text); fclose(f); }
-}
 
 static CVector* Position(void* e) {
     uint8_t* base = (uint8_t*)e;
@@ -72,7 +66,7 @@ static bool FindWall(const CVector& p, CVector& outSpot, float& outHeading) {
 static void Face(void* ped, float h) {
     *(float*)((uint8_t*)ped + 0x560) = h;
     *(float*)((uint8_t*)ped + 0x564) = h;
-    SetHeading(ped, h);
+    if (SetHeading) SetHeading(ped, h);
 }
 
 static void PlayLean(void* ped) {
@@ -99,6 +93,22 @@ static void StopLean(void* ped) {
     if (!ped || !BlendId) return;
     void* clump = *(void**)((uint8_t*)ped + 0x18);
     if (clump) BlendId(clump, 0, 3, 8.0f);
+}
+
+DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
+    if (type == 2 && ready && rs) {
+        CRect b = Button();
+        if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
+            btnFinger = finger;
+            tapped = true;
+            return;
+        }
+    }
+    if (finger == btnFinger && type != 2) {
+        if (type == 1) btnFinger = -1;
+        return;
+    }
+    TouchEvent(type, finger, x, y);
 }
 
 DECL_HOOKv(HudDraw) {
@@ -133,36 +143,23 @@ DECL_HOOKv(HudDraw) {
                            : CRGBA{ 0, 0, 0, 130 };
     CRect b = Button();
     DrawRect(b, color);
-}
 
-DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
-    if (type == 2 && ready && rs) {
-        CRect b = Button();
-        if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
-            btnFinger = finger;
-            tapped = true;
-            return;
-        }
+    bool cek[4] = { FindPlayerPed != nullptr, LineOfSight != nullptr,
+                    SetHeading != nullptr, TouchEvent != nullptr };
+    float sz = rs->h * 0.06f;
+    for (int i = 0; i < 4; i++) {
+        float x = b.left + i * sz * 1.3f;
+        CRect k = { x, b.bottom + sz * 0.3f, x + sz, b.bottom + sz * 1.3f };
+        CRGBA c = cek[i] ? CRGBA{ 40, 200, 90, 255 } : CRGBA{ 220, 40, 40, 255 };
+        DrawRect(k, c);
     }
-    if (finger == btnFinger && type != 2) {
-        if (type == 1) btnFinger = -1;
-        return;
-    }
-    TouchEvent(type, finger, x, y);
 }
 
-static void* Sym(void* lib, const char* name) {
-    void* p = (void*)aml->GetSym(lib, name);
-    if (!p) { Log("tidak ketemu:", "a"); Log(name, "a"); }
-    return p;
-}
-
-#define LOAD(var, name) *(void**)&var = Sym(lib, name)
+#define LOAD(var, name) *(void**)&var = (void*)aml->GetSym(lib, name)
 
 extern "C" void OnModLoad() {
-    Log("loaded 0.6", "w");
     void* lib = aml->GetLibHandle("libGTASA.so");
-    if (!lib) { Log("lib tidak ketemu", "a"); return; }
+    if (!lib) return;
 
     LOAD(DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
     LOAD(FindPlayerPed, "_Z13FindPlayerPedi");
@@ -180,11 +177,10 @@ extern "C" void OnModLoad() {
     LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
     LOAD(BlendId, "_ZN12CAnimManager14BlendAnimationEP7RpClumpijf");
 
-    void* hud = Sym(lib, "_ZN4CHud4DrawEv");
-    void* touch = Sym(lib, "_Z14AND_TouchEventiiii");
-    ready = FindPlayerPed && LineOfSight && SetHeading && touch && rs;
+    void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
+    void* touch = (void*)aml->GetSym(lib, "_Z14AND_TouchEventiiii");
+    ready = FindPlayerPed && LineOfSight && touch && rs;
 
-    if (DrawRect && rs && hud) HOOK(HudDraw, hud);
     if (touch) HOOK(TouchEvent, touch);
-    Log(ready ? "siap" : "ada fungsi hilang", "a");
+    if (DrawRect && rs && hud) HOOK(HudDraw, hud);
 }
