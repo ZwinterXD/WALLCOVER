@@ -1,8 +1,9 @@
 #include <mod/amlmod.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.7, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.8, gw)
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -15,9 +16,10 @@ static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
 static bool (*LineOfSight)(const CVector&, const CVector&, ColPoint&, void*&,
                            bool, bool, bool, bool, bool, bool, bool, bool);
-static void (*SetHeading)(void*, float);
 static void* (*GetPad)(int);
 static int (*GetTarget)(void*);
+static int16_t (*WalkX)(void*);
+static int16_t (*WalkY)(void*);
 static RsGlobalT* rs;
 
 static void* (*GetBlock)(const char*);
@@ -64,9 +66,14 @@ static bool FindWall(const CVector& p, CVector& outSpot, float& outHeading) {
 }
 
 static void Face(void* ped, float h) {
-    *(float*)((uint8_t*)ped + 0x560) = h;
-    *(float*)((uint8_t*)ped + 0x564) = h;
-    if (SetHeading) SetHeading(ped, h);
+    uint8_t* base = (uint8_t*)ped;
+    *(float*)(base + 0x560) = h;
+    *(float*)(base + 0x564) = h;
+    uint8_t* m = *(uint8_t**)(base + 0x14);
+    if (!m) return;
+    *(CVector*)(m + 0x00) = { cosf(h), sinf(h), 0.0f };
+    *(CVector*)(m + 0x10) = { -sinf(h), cosf(h), 0.0f };
+    *(CVector*)(m + 0x20) = { 0.0f, 0.0f, 1.0f };
 }
 
 static void PlayLean(void* ped) {
@@ -126,9 +133,11 @@ DECL_HOOKv(HudDraw) {
             else if (nearWall) inCover = FindWall(*pos, spot, heading);
         }
         if (inCover) {
+            void* pad = GetPad ? GetPad(0) : nullptr;
+            bool moving = pad && WalkX && WalkY && (abs(WalkX(pad)) > 40 || abs(WalkY(pad)) > 40);
+            bool aiming = pad && GetTarget && GetTarget(pad);
             float dx = pos->x - spot.x, dy = pos->y - spot.y;
-            bool aiming = GetPad && GetTarget && GetTarget(GetPad(0));
-            if (dx * dx + dy * dy > 9.0f) { inCover = false; StopLean(ped); }
+            if (moving || dx * dx + dy * dy > 9.0f) { inCover = false; StopLean(ped); }
             else if (aiming) StopLean(ped);
             else { pos->x = spot.x; pos->y = spot.y; Face(ped, heading); PlayLean(ped); }
         }
@@ -144,10 +153,9 @@ DECL_HOOKv(HudDraw) {
     CRect b = Button();
     DrawRect(b, color);
 
-    bool cek[4] = { FindPlayerPed != nullptr, LineOfSight != nullptr,
-                    SetHeading != nullptr, TouchEvent != nullptr };
+    bool cek[2] = { WalkX != nullptr, WalkY != nullptr };
     float sz = rs->h * 0.06f;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 2; i++) {
         float x = b.left + i * sz * 1.3f;
         CRect k = { x, b.bottom + sz * 0.3f, x + sz, b.bottom + sz * 1.3f };
         CRGBA c = cek[i] ? CRGBA{ 40, 200, 90, 255 } : CRGBA{ 220, 40, 40, 255 };
@@ -165,9 +173,10 @@ extern "C" void OnModLoad() {
     LOAD(FindPlayerPed, "_Z13FindPlayerPedi");
     LOAD(FindPlayerVehicle, "_Z17FindPlayerVehicleib");
     LOAD(LineOfSight, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
-    LOAD(SetHeading, "_ZN10CPlaceable10SetHeadingEf");
     LOAD(GetPad, "_ZN4CPad6GetPadEi");
     LOAD(GetTarget, "_ZN4CPad9GetTargetEv");
+    LOAD(WalkX, "_ZN4CPad19GetPedWalkLeftRightEv");
+    LOAD(WalkY, "_ZN4CPad16GetPedWalkUpDownEv");
     LOAD(rs, "RsGlobal");
     LOAD(GetBlock, "_ZN12CAnimManager17GetAnimationBlockEPKc");
     LOAD(GetBlockIndex, "_ZN12CAnimManager22GetAnimationBlockIndexEPKc");
