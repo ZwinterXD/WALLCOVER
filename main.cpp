@@ -1,14 +1,14 @@
 #include <mod/amlmod.h>
 #include <math.h>
 #include <stdint.h>
-#include <string.h>
+#include <time.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.21, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.23, gw)
 
-#define JARAK 0.65f        // nyandar: nembus = naikkan, melayang = turunkan
-#define LANGKAH 0.020f     // kecepatan badan geser
-#define KAKI 0.55f         // kecepatan langkah kaki
-#define LAJU 0.08f         // halusnya perpindahan
+#define JARAK 0.65f    // nembus = naikkan, melayang = turunkan
+#define LANGKAH 0.020f // kecepatan badan
+#define KAKI 0.80f     // kecepatan kaki
+#define HALUS 0.12f    // kelembutan (0.05 - 0.3)
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -34,12 +34,19 @@ static void* theCamera;
 
 static bool ready = false, inCover = false, nearWall = false, membidik = false;
 static bool animOk = true, kameraHook = false, diTepi = false;
-static uint8_t* assoc = nullptr;
+static const char* blokAktif = nullptr;   // animasi yang sedang jalan
+static const char* namaAktif = nullptr;
 static volatile bool tapped = false, bidik = false;
 static volatile int stickDX = 0;
 static int btnFinger = -1, stickFinger = -1, startX = 0;
 static CVector spot, cur, titikTepi;
-static float nX = 0, nY = 0;
+static float nX = 0, nY = 0, laju = 0, hadap = 0;
+
+static long Ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
 
 static CVector* Position(void* e) {
     uint8_t* base = (uint8_t*)e;
@@ -84,8 +91,8 @@ static bool FindWall(const CVector& p) {
     return best < 99.0f;
 }
 
-// apakah dekat ujung tembok? kalau ya, isi titik untuk mengintip
-static bool CariTepi(float z, CVector& out) {
+// hasil: 0 = bukan ujung, 1 / -1 = sisi ujungnya
+static int CariTepi(float z, CVector& out) {
     for (float d = 0.3f; d <= 0.9f; d += 0.15f) {
         for (int s = -1; s <= 1; s += 2) {
             float tx = -nY * s, ty = nX * s, x, y;
@@ -94,24 +101,23 @@ static bool CariTepi(float z, CVector& out) {
             if (!Probe(c, -nX, -nY, JARAK + 0.45f, hit, x, y) &&
                 !Probe(spot, tx, ty, d + 0.35f, hit, x, y)) {
                 out = { c.x + tx * 0.35f, c.y + ty * 0.35f, z };
-                return true;
+                return s;
             }
         }
     }
-    return false;
+    return 0;
 }
 
 static void Glide(CVector* pos, const CVector& to) {
     float dx = to.x - cur.x, dy = to.y - cur.y, d = hypotf(dx, dy);
-    if (d <= LAJU) { cur.x = to.x; cur.y = to.y; }
-    else { cur.x += dx / d * LAJU; cur.y += dy / d * LAJU; }
+    float step = fminf(0.08f, fmaxf(0.008f, d * HALUS * 1.5f));
+    if (d <= step) { cur.x = to.x; cur.y = to.y; }
+    else { cur.x += dx / d * step; cur.y += dy / d * step; }
     pos->x = cur.x; pos->y = cur.y;
 }
 
-// hadapkan badan ke arah (fx, fy)
-static void Face(void* ped, float fx, float fy) {
+static void Face(void* ped, float h) {
     uint8_t* base = (uint8_t*)ped;
-    float h = atan2f(-fx, fy);
     *(float*)(base + 0x558) = h;
     *(float*)(base + 0x55C) = h;
     uint8_t* m = *(uint8_t**)(base + 0x14);
@@ -121,36 +127,52 @@ static void Face(void* ped, float fx, float fy) {
     *(CVector*)(m + 0x20) = { 0.0f, 0.0f, 1.0f };
 }
 
-static void Play(void* ped, const char* blok, const char* name, float speed) {
-    animOk = false;
+static void Putar(void* ped, float target) {
+    float beda = atan2f(sinf(target - hadap), cosf(target - hadap));
+    hadap += beda * HALUS * 1.5f;
+    Face(ped, hadap);
+}
+
+// hentikan dorongan fisika supaya tidak getar
+static void Diam(void* ped) {
+    float* v = (float*)((uint8_t*)ped + 0x48);
+    v[0] = v[1] = 0.0f;
+}
+
+static uint8_t* Blend(void* ped, const char* blok, const char* name) {
     uint8_t* block = (uint8_t*)GetBlock(blok);
-    if (!block || !GetBlockIndex || !RequestModel || !LoadModels) return;
+    if (!block || !GetBlockIndex || !RequestModel || !LoadModels) return nullptr;
     if (!block[0x10]) {
         int index = GetBlockIndex(blok);
-        if (index < 0) return;
+        if (index < 0) return nullptr;
         RequestModel(25575 + index, 8);
         LoadModels(false);
-        if (!block[0x10]) return;
+        if (!block[0x10]) return nullptr;
     }
     void* anim = GetAnim(name, block);
     void* clump = *(void**)((uint8_t*)ped + 0x18);
-    if (!anim || !clump) return;
-    assoc = (uint8_t*)BlendHier(clump, anim, 2, 4.0f);
-    if (assoc) {
-        *(float*)(assoc + 0x24) = speed;
-        *(uint16_t*)(assoc + 0x2E) |= 0x3;
-    }
-    animOk = true;
+    if (!anim || !clump) return nullptr;
+    return (uint8_t*)BlendHier(clump, anim, 2, 3.0f);
 }
 
-static void Stop() {
-    if (!assoc) return;
-    *(float*)(assoc + 0x1C) = -8.0f;
-    *(uint16_t*)(assoc + 0x2E) |= 0x4;
-    assoc = nullptr;
+static void Play(void* ped, const char* blok, const char* name, float speed) {
+    uint8_t* a = Blend(ped, blok, name);
+    animOk = a != nullptr;
+    if (!a) return;
+    *(float*)(a + 0x24) = speed;
+    *(uint16_t*)(a + 0x2E) = (*(uint16_t*)(a + 0x2E) & ~0x4) | 0x3;
+    blokAktif = blok; namaAktif = name;
 }
 
-static void Keluar() { inCover = membidik = false; bidik = false; Stop(); }
+// ambil ulang animasinya, jangan simpan pointer lama (penyebab FC)
+static void Stop(void* ped) {
+    if (!namaAktif || !ped) return;
+    uint8_t* a = Blend(ped, blokAktif, namaAktif);
+    namaAktif = nullptr;
+    if (!a) return;
+    *(float*)(a + 0x1C) = -5.0f;
+    *(uint16_t*)(a + 0x2E) |= 0x4;
+}
 
 static void Update() {
     void* ped = FindPlayerPed(-1);
@@ -158,7 +180,7 @@ static void Update() {
     if (!ped || driving) {
         inCover = nearWall = membidik = false;
         bidik = false; tapped = false;
-        assoc = nullptr;
+        namaAktif = nullptr; laju = 0;
         return;
     }
     CVector* pos = Position(ped);
@@ -166,49 +188,75 @@ static void Update() {
 
     if (tapped) {
         tapped = false;
-        if (inCover) Keluar();
-        else if (nearWall) { inCover = true; bidik = false; cur = *pos; }
+        if (inCover) {
+            inCover = membidik = false; bidik = false; laju = 0;
+            Stop(ped);
+        } else if (nearWall) {
+            inCover = true; bidik = false; cur = *pos; laju = 0;
+            hadap = *(float*)((uint8_t*)ped + 0x558);
+        }
     }
-    if (inCover && hypotf(pos->x - cur.x, pos->y - cur.y) > 3.0f) Keluar();
+    if (inCover && hypotf(pos->x - cur.x, pos->y - cur.y) > 3.0f) {
+        inCover = membidik = false; bidik = false; laju = 0;
+        Stop(ped);
+    }
     if (!inCover) return;
 
     if (bidik) {
         if (!membidik) {
             membidik = true;
-            cur = *pos;
-            Stop();
-            diTepi = CariTepi(pos->z, titikTepi);
-            if (diTepi) {   // balik badan 180 derajat, kamera ikut ke belakang
-                Face(ped, -nX, -nY);
+            cur = *pos; laju = 0;
+            Stop(ped);
+            diTepi = CariTepi(pos->z, titikTepi) != 0;
+            if (diTepi) {
+                Face(ped, atan2f(nX, -nY));
                 if (CamBehind && theCamera) CamBehind(theCamera);
             }
         }
-        if (diTepi) Glide(pos, titikTepi);   // geser sedikit melewati sudut
-        else cur = *pos;                     // tembok biasa: bidik normal
+        if (diTepi) { Glide(pos, titikTepi); Diam(ped); }
+        else cur = *pos;
         if (UpdateRwFrame) UpdateRwFrame(ped);
         return;
     }
 
-    if (membidik) { membidik = false; cur = *pos; }
+    if (membidik) {
+        membidik = false;
+        cur = *pos;
+        hadap = *(float*)((uint8_t*)ped + 0x558);
+    }
     int dx = stickDX, batas = rs->h / 20;
     int side = dx > batas ? 1 : dx < -batas ? -1 : 0;
+
+    laju += (side * LANGKAH - laju) * HALUS;
     bool geser = false;
-    if (side) {
-        CVector next = { spot.x - nY * side * LANGKAH, spot.y + nX * side * LANGKAH, pos->z };
+    if (fabsf(laju) > 0.004f) {
+        CVector next = { spot.x - nY * laju, spot.y + nX * laju, pos->z };
         CVector hit; float x, y;
         if (Probe(next, -nX, -nY, JARAK + 0.45f, hit, x, y)) {
-            nX += (x - nX) * 0.2f; nY += (y - nY) * 0.2f;
+            nX += (x - nX) * 0.08f; nY += (y - nY) * 0.08f;
             float l = hypotf(nX, nY);
             nX /= l; nY /= l;
-            float jarak = (next.x - hit.x) * x + (next.y - hit.y) * y;
-            spot = { next.x + x * (JARAK - jarak), next.y + y * (JARAK - jarak), pos->z };
+            // koreksi jarak sedikit demi sedikit (tembok bergerigi)
+            float koreksi = (JARAK - ((next.x - hit.x) * x + (next.y - hit.y) * y)) * 0.1f;
+            spot = { next.x + x * koreksi, next.y + y * koreksi, pos->z };
             geser = true;
+        } else {
+            laju = 0;
         }
     }
     Glide(pos, spot);
-    Face(ped, nX, nY);   // punggung ke tembok
-    if (geser) Play(ped, "brs_cover", side > 0 ? "BGUN_L" : "BGUN_R", KAKI);
-    else Play(ped, "gangs", "leanIDLE", 1.0f);
+    Diam(ped);
+    Putar(ped, atan2f(-nX, nY));
+
+    if (geser) {
+        float kaki = KAKI * fmaxf(0.5f, fabsf(laju) / LANGKAH);
+        Play(ped, "brs_cover", laju > 0 ? "BGUN_L" : "BGUN_R", kaki);
+    } else {
+        CVector tmp;
+        int tepi = CariTepi(pos->z, tmp);
+        if (tepi) Play(ped, "brs_cover", tepi > 0 ? "PEEK_L" : "PEEK_R", 1.0f);
+        if (!tepi || !animOk) Play(ped, "gangs", "leanIDLE", 1.0f);
+    }
     if (UpdateRwFrame) UpdateRwFrame(ped);
 }
 
@@ -226,11 +274,14 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
             CRect b = Button();
             if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
                 btnFinger = finger;
-                tapped = true;
+                static long terakhir = 0;   // anti spam
+                if (Ms() - terakhir > 500) { terakhir = Ms(); tapped = true; }
                 return;
             }
-            if (inCover && x > rs->w * 0.90f && y > rs->h * 0.61f && y < rs->h * 0.77f)
-                bidik = !bidik;
+            if (inCover && x > rs->w * 0.90f && y > rs->h * 0.61f && y < rs->h * 0.77f) {
+                static long terakhir = 0;
+                if (Ms() - terakhir > 250) { terakhir = Ms(); bidik = !bidik; }
+            }
             if (x < rs->w * 0.4f && y > rs->h * 0.4f) { stickFinger = finger; startX = x; }
         }
         if (finger == btnFinger && type != 2) {
@@ -258,7 +309,7 @@ DECL_HOOKv(HudDraw) {
     DrawRect(b, color);
 
     float u = rs->h * 0.04f;
-    if (bidik) {   // biru = bidik biasa, kuning = di ujung tembok
+    if (bidik) {
         CRect k = { b.right + u * 0.3f, b.top, b.right + u * 1.3f, b.top + u };
         DrawRect(k, diTepi ? CRGBA{ 250, 210, 40, 230 } : CRGBA{ 40, 120, 255, 230 });
     }
