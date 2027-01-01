@@ -1,10 +1,8 @@
 #include <mod/amlmod.h>
 #include <math.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.15, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.16, gw)
 
 #define GAYA "BGUN"       // BGUN / HGUN / MELEE
 #define JARAK 0.5f        // jarak dari tembok
@@ -16,7 +14,6 @@ struct CRect { float left, top, right, bottom; };
 struct CRGBA { uint8_t r, g, b, a; };
 struct RsGlobalT { const char* name; int w, h; };
 struct ColPoint { CVector point; float pad; CVector normal; uint8_t rest[64]; };
-struct RwMem { uint8_t* start; uint32_t length; };
 
 static void (*DrawRect)(const CRect&, const CRGBA&);
 static void* (*FindPlayerPed)(int);
@@ -27,14 +24,14 @@ static void* (*GetPad)(int);
 static int (*GetTarget)(void*, bool);
 static RsGlobalT* rs;
 static void* (*GetBlock)(const char*);
+static int (*GetBlockIndex)(const char*);
+static void (*RequestModel)(int, int);
+static void (*LoadModels)(bool);
 static void* (*GetAnim)(const char*, const void*);
 static void* (*BlendHier)(void*, void*, int, float);
-static void* (*StreamOpen)(int, int, const void*);
-static int (*StreamClose)(void*, void*);
-static void (*LoadAnim)(void*, bool, const char (*)[32]);
 
 static bool ready = false, inCover = false, nearWall = false;
-static bool animOk = true, fileAda = false, membidik = false, sampai = false;
+static bool animOk = true, blokAda = false, membidik = false, sampai = false;
 static uint8_t* assoc = nullptr;
 static volatile bool tapped = false;
 static volatile int stickDX = 0;
@@ -85,7 +82,6 @@ static bool FindWall(const CVector& p) {
     return best < 99.0f;
 }
 
-// titik keluar saat bidik: lewat ujung tembok, atau maju menjauh
 static CVector Peek(float z) {
     CVector hit; float x, y;
     for (float d = 0.4f; d <= 1.4f; d += 0.2f) {
@@ -125,49 +121,23 @@ static void Face(void* ped) {
     *(CVector*)(m + 0x20) = { 0.0f, 0.0f, 1.0f };
 }
 
-// baca .ifp ke memori, lalu serahkan ke game
-static void LoadIfp() {
-    char pkg[128] = { 0 }, path[300];
-    FILE* f = fopen("/proc/self/cmdline", "r");
-    if (!f) return;
-    fread(pkg, 1, sizeof(pkg) - 1, f);
-    fclose(f);
-
-    const char* pola[2] = {
-        "/storage/emulated/0/Android/data/%s/files/wallcover/ifp/brs_cover.ifp",
-        "/storage/emulated/0/Android/data/%s/files/wallcover/brs_cover.ifp"
-    };
-    f = nullptr;
-    for (int i = 0; i < 2 && !f; i++) {
-        snprintf(path, sizeof(path), pola[i], pkg);
-        f = fopen(path, "rb");
-    }
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t* data = n > 0 ? (uint8_t*)malloc(n) : nullptr;
-    if (data && fread(data, 1, n, f) == (size_t)n) {
-        fileAda = true;
-        RwMem mem = { data, (uint32_t)n };
-        void* s = StreamOpen(3, 1, &mem);   // 3 = dari memori
-        if (s) { LoadAnim(s, true, nullptr); StreamClose(s, nullptr); }
-    }
-    free(data);
-    fclose(f);
-}
-
 static void Play(void* ped, const char* name) {
     animOk = false;
-    static bool dicoba = false;
-    if (!dicoba && StreamOpen && StreamClose && LoadAnim) { dicoba = true; LoadIfp(); }
     uint8_t* block = (uint8_t*)GetBlock("brs_cover");
-    if (!block || !block[0x10]) return;
+    blokAda = block != nullptr;
+    if (!block || !GetBlockIndex || !RequestModel || !LoadModels) return;
+    if (!block[0x10]) {
+        int index = GetBlockIndex("brs_cover");
+        if (index < 0) return;
+        RequestModel(25575 + index, 8);
+        LoadModels(false);
+        if (!block[0x10]) return;
+    }
     void* anim = GetAnim(name, block);
     void* clump = *(void**)((uint8_t*)ped + 0x18);
     if (!anim || !clump) return;
     assoc = (uint8_t*)BlendHier(clump, anim, 2, 4.0f);
-    if (assoc) *(uint16_t*)(assoc + 0x2E) |= 0x3;   // jalan + berulang
+    if (assoc) *(uint16_t*)(assoc + 0x2E) |= 0x3;
     animOk = true;
 }
 
@@ -223,7 +193,6 @@ DECL_HOOKv(HudDraw) {
             if (inCover) Keluar();
             else if (nearWall) { inCover = true; cur = *pos; }
         }
-        // pengaman kalau CJ dipindah jauh
         if (inCover && !membidik && hypotf(pos->x - cur.x, pos->y - cur.y) > 3.0f) Keluar();
 
         if (inCover && aiming) {
@@ -278,13 +247,9 @@ DECL_HOOKv(HudDraw) {
         CRect k = { b.right + u * 0.3f, b.top, b.right + u * 1.3f, b.top + u };
         DrawRect(k, CRGBA{ 40, 120, 255, 230 });
     }
-    if (!animOk) {  // 1: file terbaca, 2: fungsi lengkap
-        bool cek[2] = { fileAda, StreamOpen && StreamClose && LoadAnim };
-        for (int i = 0; i < 2; i++) {
-            float x = b.left + i * u * 1.3f;
-            CRect k = { x, b.bottom + u, x + u, b.bottom + u * 2.0f };
-            DrawRect(k, cek[i] ? hijau : merah);
-        }
+    if (!animOk) {  // merah = belum ada di gta3.img, hijau = ada tapi gagal
+        CRect k = { b.left, b.bottom + u, b.left + u, b.bottom + u * 2.0f };
+        DrawRect(k, blokAda ? hijau : merah);
     }
 }
 
@@ -303,11 +268,11 @@ extern "C" void OnModLoad() {
     if (!GetTarget) LOAD(GetTarget, "_ZN4CPad9GetTargetEb");
     LOAD(rs, "RsGlobal");
     LOAD(GetBlock, "_ZN12CAnimManager17GetAnimationBlockEPKc");
+    LOAD(GetBlockIndex, "_ZN12CAnimManager22GetAnimationBlockIndexEPKc");
+    LOAD(RequestModel, "_ZN10CStreaming12RequestModelEii");
+    LOAD(LoadModels, "_ZN10CStreaming22LoadAllRequestedModelsEb");
     LOAD(GetAnim, "_ZN12CAnimManager12GetAnimationEPKcPK10CAnimBlock");
     LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
-    LOAD(StreamOpen, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv");
-    LOAD(StreamClose, "_Z13RwStreamCloseP8RwStreamPv");
-    LOAD(LoadAnim, "_ZN12CAnimManager12LoadAnimFileEP8RwStreambPA32_c");
 
     void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
     void* touch = (void*)aml->GetSym(lib, "_Z14AND_TouchEventiiii");
