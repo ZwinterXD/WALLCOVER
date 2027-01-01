@@ -3,12 +3,13 @@
 #include <stdint.h>
 #include <time.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.23, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.24, gw)
 
 #define JARAK 0.65f    // nembus = naikkan, melayang = turunkan
 #define LANGKAH 0.020f // kecepatan badan
 #define KAKI 0.80f     // kecepatan kaki
 #define HALUS 0.12f    // kelembutan (0.05 - 0.3)
+#define PUTAR_KAMERA 0 // 1 = kamera ikut berputar di ujung (tes FC: 0)
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -34,7 +35,7 @@ static void* theCamera;
 
 static bool ready = false, inCover = false, nearWall = false, membidik = false;
 static bool animOk = true, kameraHook = false, diTepi = false;
-static const char* blokAktif = nullptr;   // animasi yang sedang jalan
+static const char* blokAktif = nullptr;
 static const char* namaAktif = nullptr;
 static volatile bool tapped = false, bidik = false;
 static volatile int stickDX = 0;
@@ -133,7 +134,6 @@ static void Putar(void* ped, float target) {
     Face(ped, hadap);
 }
 
-// hentikan dorongan fisika supaya tidak getar
 static void Diam(void* ped) {
     float* v = (float*)((uint8_t*)ped + 0x48);
     v[0] = v[1] = 0.0f;
@@ -160,11 +160,14 @@ static void Play(void* ped, const char* blok, const char* name, float speed) {
     animOk = a != nullptr;
     if (!a) return;
     *(float*)(a + 0x24) = speed;
+    // kunci bobot animasi, supaya tidak rebutan dengan idle bawaan (getar)
+    float bobot = *(float*)(a + 0x18) + 0.12f;
+    *(float*)(a + 0x18) = bobot > 1.0f ? 1.0f : bobot;
+    *(float*)(a + 0x1C) = 0.0f;
     *(uint16_t*)(a + 0x2E) = (*(uint16_t*)(a + 0x2E) & ~0x4) | 0x3;
     blokAktif = blok; namaAktif = name;
 }
 
-// ambil ulang animasinya, jangan simpan pointer lama (penyebab FC)
 static void Stop(void* ped) {
     if (!namaAktif || !ped) return;
     uint8_t* a = Blend(ped, blokAktif, namaAktif);
@@ -210,7 +213,7 @@ static void Update() {
             diTepi = CariTepi(pos->z, titikTepi) != 0;
             if (diTepi) {
                 Face(ped, atan2f(nX, -nY));
-                if (CamBehind && theCamera) CamBehind(theCamera);
+                if (PUTAR_KAMERA && CamBehind && theCamera) CamBehind(theCamera);
             }
         }
         if (diTepi) { Glide(pos, titikTepi); Diam(ped); }
@@ -236,7 +239,6 @@ static void Update() {
             nX += (x - nX) * 0.08f; nY += (y - nY) * 0.08f;
             float l = hypotf(nX, nY);
             nX /= l; nY /= l;
-            // koreksi jarak sedikit demi sedikit (tembok bergerigi)
             float koreksi = (JARAK - ((next.x - hit.x) * x + (next.y - hit.y) * y)) * 0.1f;
             spot = { next.x + x * koreksi, next.y + y * koreksi, pos->z };
             geser = true;
@@ -274,7 +276,7 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
             CRect b = Button();
             if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
                 btnFinger = finger;
-                static long terakhir = 0;   // anti spam
+                static long terakhir = 0;
                 if (Ms() - terakhir > 500) { terakhir = Ms(); tapped = true; }
                 return;
             }
