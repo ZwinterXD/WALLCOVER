@@ -1,12 +1,13 @@
 #include <mod/amlmod.h>
 #include <math.h>
 #include <stdint.h>
-#include <stdlib.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.13, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.14, gw)
 
 // BGUN = senjata panjang, HGUN = pistol, MELEE = tangan kosong
 #define GAYA "BGUN"
+// jarak CJ dari tembok: nembus = naikkan, melayang = turunkan
+#define JARAK 0.5f
 #define FILE_IFP "/sdcard/Android/data/com.rockstargames.gtasa/files/wallcover/ifp/brs_cover.ifp"
 
 struct CVector { float x, y, z; };
@@ -34,8 +35,8 @@ static bool ready = false, inCover = false, nearWall = false;
 static bool animOk = true, fileAda = false;
 static uint8_t* assoc = nullptr;
 static volatile bool tapped = false;
-static volatile int stickDX = 0, stickDY = 0;
-static int btnFinger = -1, stickFinger = -1, startX = 0, startY = 0;
+static volatile int stickDX = 0;
+static int btnFinger = -1, stickFinger = -1, startX = 0;
 static CVector spot;
 static float nX = 0, nY = 0;
 
@@ -76,7 +77,7 @@ static bool FindWall(const CVector& p) {
         best = d;
         if (!inCover) {
             nX = x; nY = y;
-            spot = { hit.x + x * 0.35f, hit.y + y * 0.35f, p.z };
+            spot = { hit.x + x * JARAK, hit.y + y * JARAK, p.z };
         }
     }
     return best < 99.0f;
@@ -100,7 +101,7 @@ static uint8_t* CoverBlock() {
     static bool dicoba = false;
     if (dicoba || !StreamOpen || !StreamClose || !LoadAnim) return nullptr;
     dicoba = true;
-    void* s = StreamOpen(2, 1, FILE_IFP);   // 2 = file, 1 = baca
+    void* s = StreamOpen(2, 1, FILE_IFP);
     if (!s) return nullptr;
     fileAda = true;
     LoadAnim(s, true, nullptr);
@@ -122,9 +123,18 @@ static void Play(void* ped, const char* name) {
 
 static void Stop() {
     if (!assoc) return;
-    *(float*)(assoc + 0x1C) = -8.0f;     // pudarkan animasi
-    *(uint16_t*)(assoc + 0x2E) |= 0x4;   // hapus setelah pudar
+    *(float*)(assoc + 0x1C) = -8.0f;
+    *(uint16_t*)(assoc + 0x2E) |= 0x4;
     assoc = nullptr;
+}
+
+// kunci jalan/lari selama cover
+DECL_HOOK(int16_t, WalkX, void* pad) {
+    return inCover ? 0 : WalkX(pad);
+}
+
+DECL_HOOK(int16_t, WalkY, void* pad) {
+    return inCover ? 0 : WalkY(pad);
 }
 
 DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
@@ -137,7 +147,7 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
                 return;
             }
             if (x < rs->w * 0.4f && y > rs->h * 0.4f) {
-                stickFinger = finger; startX = x; startY = y;
+                stickFinger = finger; startX = x;
             }
         }
         if (finger == btnFinger && type != 2) {
@@ -145,8 +155,8 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
             return;
         }
         if (finger == stickFinger) {
-            if (type == 1) { stickFinger = -1; stickDX = stickDY = 0; }
-            else { stickDX = x - startX; stickDY = y - startY; }
+            if (type == 1) { stickFinger = -1; stickDX = 0; }
+            else stickDX = x - startX;
         }
     }
     TouchEvent(type, finger, x, y);
@@ -166,13 +176,13 @@ DECL_HOOKv(HudDraw) {
             else inCover = nearWall;
         }
         if (inCover) {
-            int dx = stickDX, dy = stickDY;
+            int dx = stickDX;
             int batas = rs->h / 20;
             void* pad = GetPad ? GetPad(0) : nullptr;
             bool aiming = pad && GetTarget && GetTarget(pad);
-            bool keluar = dy > batas * 2 && dy > abs(dx);
 
-            if (keluar || hypotf(pos->x - spot.x, pos->y - spot.y) > 3.0f) {
+            // pengaman kalau CJ dipindah jauh (misi, teleport)
+            if (hypotf(pos->x - spot.x, pos->y - spot.y) > 3.0f) {
                 inCover = false; Stop();
             } else if (aiming) {
                 Stop();
@@ -182,9 +192,9 @@ DECL_HOOKv(HudDraw) {
                 if (side) {
                     CVector next = { spot.x - nY * side * 0.02f, spot.y + nX * side * 0.02f, pos->z };
                     CVector hit; float x, y;
-                    if (Probe(next, -nX, -nY, 0.8f, hit, x, y)) {
+                    if (Probe(next, -nX, -nY, JARAK + 0.45f, hit, x, y)) {
                         nX = x; nY = y;
-                        spot = { hit.x + x * 0.35f, hit.y + y * 0.35f, pos->z };
+                        spot = { hit.x + x * JARAK, hit.y + y * JARAK, pos->z };
                         anim = side > 0 ? GAYA "_L" : GAYA "_R";
                     }
                 }
@@ -207,21 +217,10 @@ DECL_HOOKv(HudDraw) {
     CRect b = Button();
     DrawRect(b, color);
 
-    if (!ready || !animOk) {
-        // !ready: GetBlock, GetAnim, BlendHier, LineOfSight
-        // animasi gagal: StreamOpen, StreamClose, LoadAnim, file ketemu
-        bool cek[4] = {
-            ready ? StreamOpen != nullptr : GetBlock != nullptr,
-            ready ? StreamClose != nullptr : GetAnim != nullptr,
-            ready ? LoadAnim != nullptr : BlendHier != nullptr,
-            ready ? fileAda : LineOfSight != nullptr
-        };
+    if (!animOk) {   // kotak merah = animasi gagal dimuat
         float u = rs->h * 0.04f;
-        for (int i = 0; i < 4; i++) {
-            float x = b.left + i * u * 1.3f;
-            CRect k = { x, b.bottom + u, x + u, b.bottom + u * 2.0f };
-            DrawRect(k, cek[i] ? hijau : merah);
-        }
+        CRect k = { b.left, b.bottom + u, b.left + u, b.bottom + u * 2.0f };
+        DrawRect(k, fileAda ? hijau : merah);
     }
 }
 
@@ -247,8 +246,12 @@ extern "C" void OnModLoad() {
 
     void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
     void* touch = (void*)aml->GetSym(lib, "_Z14AND_TouchEventiiii");
+    void* wx = (void*)aml->GetSym(lib, "_ZN4CPad19GetPedWalkLeftRightEv");
+    void* wy = (void*)aml->GetSym(lib, "_ZN4CPad16GetPedWalkUpDownEv");
     ready = DrawRect && FindPlayerPed && LineOfSight && rs && GetBlock && GetAnim && BlendHier;
 
+    if (wx) HOOK(WalkX, wx);
+    if (wy) HOOK(WalkY, wy);
     if (touch) HOOK(TouchEvent, touch);
     if (DrawRect && rs && hud) HOOK(HudDraw, hud);
 }
