@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.11, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.12, gw)
 
 // BGUN = senjata panjang, HGUN = pistol, MELEE = tangan kosong
 #define GAYA "BGUN"
@@ -35,7 +35,7 @@ static volatile bool tapped = false;
 static volatile int stickDX = 0, stickDY = 0;
 static int btnFinger = -1, stickFinger = -1, startX = 0, startY = 0;
 static CVector spot;
-static float nX = 0, nY = 0;   // arah menjauhi tembok
+static float nX = 0, nY = 0;
 
 static CVector* Position(void* e) {
     uint8_t* base = (uint8_t*)e;
@@ -144,7 +144,7 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
 
 DECL_HOOKv(HudDraw) {
     HudDraw();
-    void* ped = FindPlayerPed(-1);
+    void* ped = FindPlayerPed ? FindPlayerPed(-1) : nullptr;
     bool driving = FindPlayerVehicle && FindPlayerVehicle(-1, false);
 
     if (ready && ped && !driving) {
@@ -188,14 +188,25 @@ DECL_HOOKv(HudDraw) {
         tapped = false;
     }
 
-    CRGBA color = inCover ? CRGBA{ 40, 200, 90, 220 }
+    CRGBA color = !ready ? CRGBA{ 220, 40, 40, 220 }
+                : inCover ? CRGBA{ 40, 200, 90, 220 }
                 : nearWall ? CRGBA{ 0, 0, 0, 220 }
                            : CRGBA{ 0, 0, 0, 130 };
     CRect b = Button();
     DrawRect(b, color);
-    if (!animOk) {   // kotak merah = animasi gagal dimuat
-        float s = rs->h * 0.06f;
-        CRect k = { b.left, b.bottom + s * 0.3f, b.left + s, b.bottom + s * 1.3f };
+
+    float u = rs->h * 0.04f;
+    if (!ready) {   // diagnosis fungsi yang hilang
+        void* cek[9] = { (void*)GetBlock, (void*)GetBlockIndex, (void*)RequestModel,
+                         (void*)LoadModels, (void*)GetAnim, (void*)BlendHier,
+                         (void*)BlendId, (void*)FindPlayerPed, (void*)LineOfSight };
+        for (int i = 0; i < 9; i++) {
+            float x = b.left + i * u * 1.3f;
+            CRect k = { x, b.bottom + u, x + u, b.bottom + u * 2.0f };
+            DrawRect(k, cek[i] ? CRGBA{ 40, 200, 90, 255 } : CRGBA{ 220, 40, 40, 255 });
+        }
+    } else if (!animOk) {   // satu kotak merah = animasi gagal dimuat
+        CRect k = { b.left, b.bottom + u, b.left + u, b.bottom + u * 2.0f };
         DrawRect(k, CRGBA{ 220, 40, 40, 255 });
     }
 }
@@ -226,8 +237,6 @@ extern "C" void OnModLoad() {
     ready = DrawRect && FindPlayerPed && LineOfSight && rs && GetBlock && GetBlockIndex &&
             RequestModel && LoadModels && GetAnim && BlendHier && BlendId;
 
-    if (ready && hud && touch) {
-        HOOK(HudDraw, hud);
-        HOOK(TouchEvent, touch);
-    }
+    if (touch) HOOK(TouchEvent, touch);
+    if (DrawRect && rs && hud) HOOK(HudDraw, hud);
 }
