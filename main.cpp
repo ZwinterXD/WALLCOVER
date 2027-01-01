@@ -1,9 +1,9 @@
+
 #include <mod/amlmod.h>
 #include <math.h>
 #include <stdint.h>
-#include <string.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.20, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.21, gw)
 
 #define GAYA "BGUN"
 #define JARAK 0.5f
@@ -11,10 +11,22 @@ MYMOD(net.gw.wallcover, WallCover, 0.20, gw)
 #define LAJU 0.12f
 #define MAJU_BIDIK 2.5f
 
-struct CVector { float x, y, z; };
-struct CRect { float left, top, right, bottom; };
-struct CRGBA { uint8_t r, g, b, a; };
-struct RsGlobalT { const char* name; int w, h; };
+struct CVector {
+    float x, y, z;
+};
+
+struct CRect {
+    float left, top, right, bottom;
+};
+
+struct CRGBA {
+    uint8_t r, g, b, a;
+};
+
+struct RsGlobalT {
+    const char* name;
+    int w, h;
+};
 
 struct ColPoint {
     CVector point;
@@ -28,8 +40,12 @@ static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
 
 static bool (*LineOfSight)(
-    const CVector&, const CVector&, ColPoint&, void*&,
-    bool, bool, bool, bool, bool, bool, bool, bool
+    const CVector&,
+    const CVector&,
+    ColPoint&,
+    void*&,
+    bool, bool, bool, bool,
+    bool, bool, bool, bool
 );
 
 static RsGlobalT* rs;
@@ -47,7 +63,7 @@ static bool inCover = false;
 static bool nearWall = false;
 static bool membidik = false;
 static bool sampai = false;
-static bool animOk = false;
+static bool animOk = true;
 static bool kameraHook = false;
 
 static uint8_t* assoc = nullptr;
@@ -61,32 +77,29 @@ static int stickFinger = -1;
 static int startX = 0;
 static int arah = 1;
 
-static CVector spot = {};
-static CVector cur = {};
-static CVector titikBidik = {};
+static CVector spot;
+static CVector cur;
+static CVector titikBidik;
 
 static float nX = 0.0f;
 static float nY = 0.0f;
 
-static char currentAnim[32] = "";
+// =====================================================
+// POSITION
+// =====================================================
 
 static CVector* Position(void* e) {
-    if (!e) return nullptr;
-
     uint8_t* base = (uint8_t*)e;
-    uint8_t* m = *(uint8_t**)(base + 0x14);
+    uint8_t* matrix = *(uint8_t**)(base + 0x14);
 
-    return m
-        ? (CVector*)(m + 0x30)
+    return matrix
+        ? (CVector*)(matrix + 0x30)
         : (CVector*)(base + 0x04);
 }
 
-static float Distance2D(
-    const CVector& a,
-    const CVector& b
-) {
-    return hypotf(a.x - b.x, a.y - b.y);
-}
+// =====================================================
+// BUTTON
+// =====================================================
 
 static CRect Button() {
     float w = (float)rs->w;
@@ -100,9 +113,9 @@ static CRect Button() {
     };
 }
 
-// ==================================================
-// WALL DETECTION
-// ==================================================
+// =====================================================
+// WALL PROBE
+// =====================================================
 
 static bool Probe(
     const CVector& p,
@@ -113,22 +126,31 @@ static bool Probe(
     float& outX,
     float& outY
 ) {
-    if (!LineOfSight) return false;
-
     CVector end = {
         p.x + dirX * len,
         p.y + dirY * len,
         p.z
     };
 
-    ColPoint cp = {};
+    ColPoint cp;
     void* ent = nullptr;
 
     if (!LineOfSight(
-        p, end, cp, ent,
-        true, false, false, true,
-        false, false, false, false
-    )) return false;
+        p,
+        end,
+        cp,
+        ent,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+    )) {
+        return false;
+    }
 
     if (fabsf(cp.normal.z) > 0.3f)
         return false;
@@ -136,7 +158,7 @@ static bool Probe(
     float x = cp.normal.x;
     float y = cp.normal.y;
 
-    float l = hypotf(x, y);
+    float l = sqrtf(x * x + y * y);
 
     if (l < 0.01f)
         return false;
@@ -144,10 +166,8 @@ static bool Probe(
     x /= l;
     y /= l;
 
-    if (
-        x * (p.x - cp.point.x) +
-        y * (p.y - cp.point.y) < 0.0f
-    ) {
+    if (x * (p.x - cp.point.x) +
+        y * (p.y - cp.point.y) < 0.0f) {
         x = -x;
         y = -y;
     }
@@ -159,13 +179,12 @@ static bool Probe(
     return true;
 }
 
+// =====================================================
+// FIND WALL
+// =====================================================
+
 static bool FindWall(const CVector& p) {
     float best = 99.0f;
-
-    float bestX = nX;
-    float bestY = nY;
-
-    CVector bestHit = {};
 
     for (int i = 0; i < 16; i++) {
         float a = i * 0.392699f;
@@ -181,86 +200,143 @@ static bool FindWall(const CVector& p) {
             hit,
             x,
             y
-        )) continue;
+        )) {
+            continue;
+        }
 
         float d = hypotf(
             hit.x - p.x,
             hit.y - p.y
         );
 
-        if (d >= best) continue;
+        if (d >= best)
+            continue;
 
         best = d;
-        bestX = x;
-        bestY = y;
-        bestHit = hit;
-    }
 
-    if (best >= 99.0f)
-        return false;
+        if (!inCover) {
+            nX = x;
+            nY = y;
 
-    if (!inCover) {
-        nX += (bestX - nX) * 0.35f;
-        nY += (bestY - nY) * 0.35f;
-
-        float l = hypotf(nX, nY);
-
-        if (l > 0.001f) {
-            nX /= l;
-            nY /= l;
+            spot = {
+                hit.x + x * JARAK,
+                hit.y + y * JARAK,
+                p.z
+            };
         }
-
-        spot = {
-            bestHit.x + nX * JARAK,
-            bestHit.y + nY * JARAK,
-            p.z
-        };
     }
 
-    return true;
+    return best < 99.0f;
 }
 
-// ==================================================
-// POSITION MOVEMENT
-// ==================================================
+// =====================================================
+// PEEK POSITION
+// =====================================================
 
-static bool Glide(
-    CVector* pos,
-    const CVector& target
-) {
-    if (!pos) return false;
+static CVector Peek(float z) {
+    CVector hit;
+    float x, y;
 
-    float dx = target.x - cur.x;
-    float dy = target.y - cur.y;
+    for (float d = 0.4f; d <= 1.4f; d += 0.2f) {
+        for (int i = 0; i < 2; i++) {
+            int s = i ? -arah : arah;
+
+            float tx = -nY * s;
+            float ty = nX * s;
+
+            CVector c = {
+                spot.x + tx * d,
+                spot.y + ty * d,
+                z
+            };
+
+            if (
+                !Probe(
+                    c,
+                    -nX,
+                    -nY,
+                    JARAK + 0.45f,
+                    hit,
+                    x,
+                    y
+                ) &&
+                !Probe(
+                    spot,
+                    tx,
+                    ty,
+                    d + 0.6f,
+                    hit,
+                    x,
+                    y
+                )
+            ) {
+                return {
+                    c.x + tx * 0.6f,
+                    c.y + ty * 0.6f,
+                    z
+                };
+            }
+        }
+    }
+
+    float maju = MAJU_BIDIK;
+
+    if (Probe(
+        spot,
+        nX,
+        nY,
+        maju + 0.3f,
+        hit,
+        x,
+        y
+    )) {
+        maju = fmaxf(
+            0.0f,
+            hypotf(
+                hit.x - spot.x,
+                hit.y - spot.y
+            ) - 0.5f
+        );
+    }
+
+    return {
+        spot.x + nX * maju,
+        spot.y + nY * maju,
+        z
+    };
+}
+
+// =====================================================
+// GLIDE
+// =====================================================
+
+static bool Glide(CVector* pos, const CVector& to) {
+    float dx = to.x - cur.x;
+    float dy = to.y - cur.y;
 
     float d = hypotf(dx, dy);
 
-    if (d <= LAJU || d < 0.0001f) {
-        cur.x = target.x;
-        cur.y = target.y;
-    }
-    else {
-        float step = LAJU / d;
+    bool tiba = d <= LAJU;
 
-        cur.x += dx * step;
-        cur.y += dy * step;
+    if (tiba) {
+        cur.x = to.x;
+        cur.y = to.y;
+    } else if (d > 0.001f) {
+        cur.x += dx / d * LAJU;
+        cur.y += dy / d * LAJU;
     }
-
-    cur.z = target.z;
 
     pos->x = cur.x;
     pos->y = cur.y;
 
-    return Distance2D(cur, target) < 0.001f;
+    return tiba;
 }
 
-// ==================================================
-// CHARACTER ROTATION
-// ==================================================
+// =====================================================
+// FACE WALL
+// =====================================================
 
 static void Face(void* ped) {
-    if (!ped) return;
-
     uint8_t* base = (uint8_t*)ped;
 
     float h = atan2f(-nX, nY);
@@ -268,156 +344,108 @@ static void Face(void* ped) {
     *(float*)(base + 0x558) = h;
     *(float*)(base + 0x55C) = h;
 
-    uint8_t* m = *(uint8_t**)(base + 0x14);
+    uint8_t* matrix = *(uint8_t**)(base + 0x14);
 
-    if (!m) return;
+    if (!matrix)
+        return;
 
-    *(CVector*)(m + 0x00) = {
-        cosf(h), sinf(h), 0.0f
+    *(CVector*)(matrix + 0x00) = {
+        cosf(h),
+        sinf(h),
+        0.0f
     };
 
-    *(CVector*)(m + 0x10) = {
-        -sinf(h), cosf(h), 0.0f
+    *(CVector*)(matrix + 0x10) = {
+        -sinf(h),
+        cosf(h),
+        0.0f
     };
 
-    *(CVector*)(m + 0x20) = {
-        0.0f, 0.0f, 1.0f
+    *(CVector*)(matrix + 0x20) = {
+        0.0f,
+        0.0f,
+        1.0f
     };
 }
 
-// ==================================================
-// ANIMATION
-// ==================================================
-
-static void Stop() {
-    if (assoc) {
-        *(float*)(assoc + 0x1C) = -8.0f;
-        *(uint16_t*)(assoc + 0x2E) |= 0x4;
-
-        assoc = nullptr;
-    }
-
-    currentAnim[0] = '\0';
-    animOk = false;
-}
+// =====================================================
+// ANIMATION - V0.17 SYSTEM
+// =====================================================
 
 static void Play(void* ped, const char* name) {
-    if (!ped || !name) return;
+    animOk = false;
 
-    // Jangan blend ulang animasi yang sama.
-    if (
-        assoc &&
-        strcmp(currentAnim, name) == 0
-    ) {
-        animOk = true;
+    uint8_t* block = (uint8_t*)GetBlock("brs_cover");
+
+    if (!block ||
+        !GetBlockIndex ||
+        !RequestModel ||
+        !LoadModels) {
         return;
     }
-
-    void* blockPtr = GetBlock
-        ? GetBlock("brs_cover")
-        : nullptr;
-
-    if (!blockPtr) {
-        animOk = false;
-        return;
-    }
-
-    uint8_t* block = (uint8_t*)blockPtr;
 
     if (!block[0x10]) {
-        if (
-            !GetBlockIndex ||
-            !RequestModel ||
-            !LoadModels
-        ) {
-            animOk = false;
-            return;
-        }
-
         int index = GetBlockIndex("brs_cover");
 
-        if (index < 0) {
-            animOk = false;
+        if (index < 0)
             return;
-        }
 
         RequestModel(25575 + index, 8);
         LoadModels(false);
 
-        if (!block[0x10]) {
-            animOk = false;
+        if (!block[0x10])
             return;
-        }
-    }
-
-    if (!GetAnim || !BlendHier) {
-        animOk = false;
-        return;
     }
 
     void* anim = GetAnim(name, block);
 
-    void* clump = *(void**)(
-        (uint8_t*)ped + 0x18
-    );
+    void* clump = *(void**)((uint8_t*)ped + 0x18);
 
-    if (!anim || !clump) {
-        animOk = false;
+    if (!anim || !clump)
         return;
-    }
 
-    Stop();
-
-    uint8_t* newAssoc = (uint8_t*)BlendHier(
+    assoc = (uint8_t*)BlendHier(
         clump,
         anim,
         2,
         4.0f
     );
 
-    if (!newAssoc) {
-        animOk = false;
-        return;
+    if (assoc) {
+        *(float*)(assoc + 0x24) = 1.3f;
+        *(uint16_t*)(assoc + 0x2E) |= 0x3;
     }
-
-    assoc = newAssoc;
-
-    *(float*)(assoc + 0x24) = 1.3f;
-    *(uint16_t*)(assoc + 0x2E) |= 0x3;
-
-    strncpy(
-        currentAnim,
-        name,
-        sizeof(currentAnim) - 1
-    );
-
-    currentAnim[sizeof(currentAnim) - 1] = '\0';
 
     animOk = true;
 }
 
-// ==================================================
-// COVER EXIT
-// ==================================================
+static void Stop() {
+    if (!assoc)
+        return;
+
+    *(float*)(assoc + 0x1C) = -8.0f;
+    *(uint16_t*)(assoc + 0x2E) |= 0x4;
+
+    assoc = nullptr;
+}
+
+// =====================================================
+// EXIT COVER
+// =====================================================
 
 static void Keluar() {
     inCover = false;
     membidik = false;
     bidik = false;
-    sampai = false;
-
-    stickDX = 0;
 
     Stop();
 }
 
-// ==================================================
-// UPDATE
-// ==================================================
+// =====================================================
+// MAIN UPDATE
+// =====================================================
 
 static void Update() {
-    if (!ready || !rs) return;
-
     void* ped = FindPlayerPed(-1);
 
     bool driving =
@@ -425,15 +453,18 @@ static void Update() {
         FindPlayerVehicle(-1, false);
 
     if (!ped || driving) {
-        Keluar();
+        inCover = false;
         nearWall = false;
+        membidik = false;
+
+        bidik = false;
         tapped = false;
+        assoc = nullptr;
+
         return;
     }
 
     CVector* pos = Position(ped);
-
-    if (!pos) return;
 
     nearWall = FindWall(*pos);
 
@@ -442,37 +473,44 @@ static void Update() {
 
         if (inCover) {
             Keluar();
-        }
-        else if (nearWall) {
+        } else if (nearWall) {
             inCover = true;
-            membidik = false;
             bidik = false;
-
             cur = *pos;
-            sampai = false;
         }
+    }
+
+    if (
+        inCover &&
+        !membidik &&
+        hypotf(
+            pos->x - cur.x,
+            pos->y - cur.y
+        ) > 3.0f
+    ) {
+        Keluar();
     }
 
     if (!inCover)
         return;
 
-    if (
-        !membidik &&
-        Distance2D(*pos, cur) > 3.0f
-    ) {
-        Keluar();
-        return;
-    }
-
-    // MODE BIDIK
+    // AIM MODE
     if (bidik) {
         if (!membidik) {
             membidik = true;
             sampai = false;
 
             cur = *pos;
+            titikBidik = Peek(pos->z);
 
             Stop();
+        }
+
+        if (!sampai) {
+            sampai = Glide(pos, titikBidik);
+
+            if (UpdateRwFrame)
+                UpdateRwFrame(ped);
         }
 
         return;
@@ -480,19 +518,17 @@ static void Update() {
 
     if (membidik) {
         membidik = false;
-        sampai = false;
         cur = *pos;
     }
 
-    // MOVEMENT
+    // JOYSTICK
     int dx = stickDX;
     int batas = rs->h / 20;
 
     int side =
         dx > batas ? 1 :
-        dx < -batas ? -1 : 0;
-
-    bool geser = false;
+        dx < -batas ? -1 :
+        0;
 
     if (side) {
         arah = side;
@@ -534,8 +570,6 @@ static void Update() {
                 next.y + y * (JARAK - jarak),
                 pos->z
             };
-
-            geser = true;
         }
     }
 
@@ -544,13 +578,13 @@ static void Update() {
 
     const char* anim = GAYA "_IDLE";
 
-    if (geser) {
+    // Keep directional animation while joystick is held.
+    if (side != 0) {
         anim = side > 0
             ? GAYA "_L"
             : GAYA "_R";
-    }
-    else if (hypotf(gx, gy) > 0.15f) {
-        anim = (gx * -nY + gy * nX) >= 0
+    } else if (hypotf(gx, gy) > 0.15f) {
+        anim = (gx * -nY + gy * nX) >= 0.0f
             ? GAYA "_L"
             : GAYA "_R";
     }
@@ -565,9 +599,9 @@ static void Update() {
         UpdateRwFrame(ped);
 }
 
-// ==================================================
-// INPUT HOOKS
-// ==================================================
+// =====================================================
+// WALK HOOKS
+// =====================================================
 
 DECL_HOOK(int16_t, WalkX, void* pad) {
     return inCover ? 0 : WalkX(pad);
@@ -577,9 +611,9 @@ DECL_HOOK(int16_t, WalkY, void* pad) {
     return inCover ? 0 : WalkY(pad);
 }
 
-// ==================================================
-// CAMERA
-// ==================================================
+// =====================================================
+// CAMERA HOOK
+// =====================================================
 
 DECL_HOOKv(CamProcess, void* cam) {
     if (ready)
@@ -588,9 +622,9 @@ DECL_HOOKv(CamProcess, void* cam) {
     CamProcess(cam);
 }
 
-// ==================================================
-// TOUCH
-// ==================================================
+// =====================================================
+// TOUCH EVENT
+// =====================================================
 
 DECL_HOOKv(
     TouchEvent,
@@ -599,7 +633,7 @@ DECL_HOOKv(
     int x,
     int y
 ) {
-    if (ready && rs) {
+    if (ready) {
         if (type == 2) {
             CRect b = Button();
 
@@ -632,10 +666,7 @@ DECL_HOOKv(
             }
         }
 
-        if (
-            finger == btnFinger &&
-            type != 2
-        ) {
+        if (finger == btnFinger && type != 2) {
             if (type == 1)
                 btnFinger = -1;
 
@@ -646,8 +677,7 @@ DECL_HOOKv(
             if (type == 1) {
                 stickFinger = -1;
                 stickDX = 0;
-            }
-            else {
+            } else {
                 stickDX = x - startX;
             }
         }
@@ -656,9 +686,9 @@ DECL_HOOKv(
     TouchEvent(type, finger, x, y);
 }
 
-// ==================================================
-// HUD
-// ==================================================
+// =====================================================
+// HUD DRAW
+// =====================================================
 
 DECL_HOOKv(HudDraw) {
     HudDraw();
@@ -666,17 +696,22 @@ DECL_HOOKv(HudDraw) {
     if (ready && !kameraHook)
         Update();
 
-    if (!rs || !DrawRect)
-        return;
+    CRGBA hijau = {
+        40, 200, 90, 220
+    };
 
-    CRGBA hijau = { 40, 200, 90, 220 };
-    CRGBA merah = { 220, 40, 40, 220 };
+    CRGBA merah = {
+        220, 40, 40, 220
+    };
 
     CRGBA color =
-        !ready ? merah :
-        inCover ? hijau :
-        nearWall ? CRGBA{ 0, 0, 0, 220 } :
-                   CRGBA{ 0, 0, 0, 130 };
+        !ready
+            ? merah
+            : inCover
+                ? hijau
+                : nearWall
+                    ? CRGBA{0, 0, 0, 220}
+                    : CRGBA{0, 0, 0, 130};
 
     CRect b = Button();
 
@@ -694,11 +729,11 @@ DECL_HOOKv(HudDraw) {
 
         DrawRect(
             k,
-            CRGBA{ 40, 120, 255, 230 }
+            CRGBA{40, 120, 255, 230}
         );
     }
 
-    if (!animOk && inCover) {
+    if (!animOk) {
         CRect k = {
             b.left,
             b.bottom + u,
@@ -710,16 +745,16 @@ DECL_HOOKv(HudDraw) {
     }
 }
 
-// ==================================================
+// =====================================================
 // LOAD SYMBOL
-// ==================================================
+// =====================================================
 
 #define LOAD(var, name) \
     *(void**)&var = (void*)aml->GetSym(lib, name)
 
-// ==================================================
-// INITIALIZATION
-// ==================================================
+// =====================================================
+// MOD LOAD
+// =====================================================
 
 extern "C" void OnModLoad() {
     void* lib = aml->GetLibHandle("libGTASA.so");
