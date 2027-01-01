@@ -5,9 +5,9 @@
 
 MYMOD(net.gw.wallcover, WallCover, 1.0, gw)
 
-#define JARAK 0.55f    // nembus = naikkan, melayang = turunkan
-#define LANGKAH 0.020f // kecepatan badan
-#define KAKI 0.25f     // kecepatan kaki
+#define JARAK 0.70f    // nembus = naikkan, melayang = turunkan
+#define LANGKAH 0.030f // kecepatan badan
+#define KAKI 0.30f     // kecepatan kaki
 #define HALUS 0.12f    // kelembutan (0.05 - 0.3)
 
 struct CVector { float x, y, z; };
