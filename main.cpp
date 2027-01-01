@@ -3,13 +3,12 @@
 #include <stdint.h>
 #include <string.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.20, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.21, gw)
 
 #define JARAK 0.65f        // nyandar: nembus = naikkan, melayang = turunkan
-#define JARAK_BIDIK 1.00f  // jarak dari tembok saat bidik
-#define LANGKAH 0.012f     // kecepatan badan geser
+#define LANGKAH 0.020f     // kecepatan badan geser
 #define KAKI 0.55f         // kecepatan langkah kaki
-#define LAJU 0.08f         // halusnya maju/mundur saat bidik
+#define LAJU 0.08f         // halusnya perpindahan
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -30,14 +29,16 @@ static void (*LoadModels)(bool);
 static void* (*GetAnim)(const char*, const void*);
 static void* (*BlendHier)(void*, void*, int, float);
 static void (*UpdateRwFrame)(void*);
+static void (*CamBehind)(void*);
+static void* theCamera;
 
 static bool ready = false, inCover = false, nearWall = false, membidik = false;
-static bool animOk = true, kameraHook = false;
+static bool animOk = true, kameraHook = false, diTepi = false;
 static uint8_t* assoc = nullptr;
 static volatile bool tapped = false, bidik = false;
 static volatile int stickDX = 0;
 static int btnFinger = -1, stickFinger = -1, startX = 0;
-static CVector spot, cur;
+static CVector spot, cur, titikTepi;
 static float nX = 0, nY = 0;
 
 static CVector* Position(void* e) {
@@ -83,6 +84,23 @@ static bool FindWall(const CVector& p) {
     return best < 99.0f;
 }
 
+// apakah dekat ujung tembok? kalau ya, isi titik untuk mengintip
+static bool CariTepi(float z, CVector& out) {
+    for (float d = 0.3f; d <= 0.9f; d += 0.15f) {
+        for (int s = -1; s <= 1; s += 2) {
+            float tx = -nY * s, ty = nX * s, x, y;
+            CVector hit;
+            CVector c = { spot.x + tx * d, spot.y + ty * d, z };
+            if (!Probe(c, -nX, -nY, JARAK + 0.45f, hit, x, y) &&
+                !Probe(spot, tx, ty, d + 0.35f, hit, x, y)) {
+                out = { c.x + tx * 0.35f, c.y + ty * 0.35f, z };
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void Glide(CVector* pos, const CVector& to) {
     float dx = to.x - cur.x, dy = to.y - cur.y, d = hypotf(dx, dy);
     if (d <= LAJU) { cur.x = to.x; cur.y = to.y; }
@@ -90,10 +108,10 @@ static void Glide(CVector* pos, const CVector& to) {
     pos->x = cur.x; pos->y = cur.y;
 }
 
-// punggung ke tembok
-static void Face(void* ped) {
+// hadapkan badan ke arah (fx, fy)
+static void Face(void* ped, float fx, float fy) {
     uint8_t* base = (uint8_t*)ped;
-    float h = atan2f(-nX, nY);
+    float h = atan2f(-fx, fy);
     *(float*)(base + 0x558) = h;
     *(float*)(base + 0x55C) = h;
     uint8_t* m = *(uint8_t**)(base + 0x14);
@@ -155,10 +173,18 @@ static void Update() {
     if (!inCover) return;
 
     if (bidik) {
-        if (!membidik) { membidik = true; cur = *pos; Stop(); }
-        float maju = JARAK_BIDIK - JARAK;
-        CVector out = { spot.x + nX * maju, spot.y + nY * maju, pos->z };
-        Glide(pos, out);
+        if (!membidik) {
+            membidik = true;
+            cur = *pos;
+            Stop();
+            diTepi = CariTepi(pos->z, titikTepi);
+            if (diTepi) {   // balik badan 180 derajat, kamera ikut ke belakang
+                Face(ped, -nX, -nY);
+                if (CamBehind && theCamera) CamBehind(theCamera);
+            }
+        }
+        if (diTepi) Glide(pos, titikTepi);   // geser sedikit melewati sudut
+        else cur = *pos;                     // tembok biasa: bidik normal
         if (UpdateRwFrame) UpdateRwFrame(ped);
         return;
     }
@@ -180,7 +206,7 @@ static void Update() {
         }
     }
     Glide(pos, spot);
-    Face(ped);
+    Face(ped, nX, nY);   // punggung ke tembok
     if (geser) Play(ped, "brs_cover", side > 0 ? "BGUN_L" : "BGUN_R", KAKI);
     else Play(ped, "gangs", "leanIDLE", 1.0f);
     if (UpdateRwFrame) UpdateRwFrame(ped);
@@ -232,9 +258,9 @@ DECL_HOOKv(HudDraw) {
     DrawRect(b, color);
 
     float u = rs->h * 0.04f;
-    if (bidik) {
+    if (bidik) {   // biru = bidik biasa, kuning = di ujung tembok
         CRect k = { b.right + u * 0.3f, b.top, b.right + u * 1.3f, b.top + u };
-        DrawRect(k, CRGBA{ 40, 120, 255, 230 });
+        DrawRect(k, diTepi ? CRGBA{ 250, 210, 40, 230 } : CRGBA{ 40, 120, 255, 230 });
     }
     if (!animOk) {
         CRect k = { b.left, b.bottom + u, b.left + u, b.bottom + u * 2.0f };
@@ -260,6 +286,8 @@ extern "C" void OnModLoad() {
     LOAD(GetAnim, "_ZN12CAnimManager12GetAnimationEPKcPK10CAnimBlock");
     LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
     LOAD(UpdateRwFrame, "_ZN7CEntity13UpdateRwFrameEv");
+    LOAD(CamBehind, "_ZN7CCamera48SetCameraDirectlyBehindForFollowPed_CamOnAStringEv");
+    LOAD(theCamera, "TheCamera");
 
     void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
     void* cam = (void*)aml->GetSym(lib, "_ZN7CCamera7ProcessEv");
