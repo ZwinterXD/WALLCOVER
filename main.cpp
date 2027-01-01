@@ -3,10 +3,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.12, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.13, gw)
 
 // BGUN = senjata panjang, HGUN = pistol, MELEE = tangan kosong
 #define GAYA "BGUN"
+#define FILE_IFP "/sdcard/Android/data/com.rockstargames.gtasa/files/wallcover/ifp/brs_cover.ifp"
 
 struct CVector { float x, y, z; };
 struct CRect { float left, top, right, bottom; };
@@ -23,14 +24,15 @@ static void* (*GetPad)(int);
 static int (*GetTarget)(void*);
 static RsGlobalT* rs;
 static void* (*GetBlock)(const char*);
-static int (*GetBlockIndex)(const char*);
-static void (*RequestModel)(int, int);
-static void (*LoadModels)(bool);
 static void* (*GetAnim)(const char*, const void*);
 static void* (*BlendHier)(void*, void*, int, float);
-static void* (*BlendId)(void*, int, unsigned int, float);
+static void* (*StreamOpen)(int, int, const void*);
+static int (*StreamClose)(void*, void*);
+static void (*LoadAnim)(void*, bool, const char (*)[32]);
 
-static bool ready = false, inCover = false, nearWall = false, animOn = false, animOk = true;
+static bool ready = false, inCover = false, nearWall = false;
+static bool animOk = true, fileAda = false;
+static uint8_t* assoc = nullptr;
 static volatile bool tapped = false;
 static volatile int stickDX = 0, stickDY = 0;
 static int btnFinger = -1, stickFinger = -1, startX = 0, startY = 0;
@@ -92,29 +94,37 @@ static void Face(void* ped) {
     *(CVector*)(m + 0x20) = { 0.0f, 0.0f, 1.0f };
 }
 
+static uint8_t* CoverBlock() {
+    uint8_t* block = (uint8_t*)GetBlock("brs_cover");
+    if (block && block[0x10]) return block;
+    static bool dicoba = false;
+    if (dicoba || !StreamOpen || !StreamClose || !LoadAnim) return nullptr;
+    dicoba = true;
+    void* s = StreamOpen(2, 1, FILE_IFP);   // 2 = file, 1 = baca
+    if (!s) return nullptr;
+    fileAda = true;
+    LoadAnim(s, true, nullptr);
+    StreamClose(s, nullptr);
+    block = (uint8_t*)GetBlock("brs_cover");
+    return (block && block[0x10]) ? block : nullptr;
+}
+
 static void Play(void* ped, const char* name) {
     animOk = false;
-    uint8_t* block = (uint8_t*)GetBlock("brs_cover");
+    uint8_t* block = CoverBlock();
     if (!block) return;
-    if (!block[0x10]) {
-        int index = GetBlockIndex("brs_cover");
-        if (index < 0) return;
-        RequestModel(25575 + index, 8);
-        LoadModels(false);
-        if (!block[0x10]) return;
-    }
     void* anim = GetAnim(name, block);
     void* clump = *(void**)((uint8_t*)ped + 0x18);
     if (!anim || !clump) return;
-    BlendHier(clump, anim, 2, 4.0f);
-    animOk = animOn = true;
+    assoc = (uint8_t*)BlendHier(clump, anim, 2, 4.0f);
+    animOk = true;
 }
 
-static void Stop(void* ped) {
-    if (!animOn) return;
-    animOn = false;
-    void* clump = *(void**)((uint8_t*)ped + 0x18);
-    if (clump) BlendId(clump, 0, 3, 8.0f);
+static void Stop() {
+    if (!assoc) return;
+    *(float*)(assoc + 0x1C) = -8.0f;     // pudarkan animasi
+    *(uint16_t*)(assoc + 0x2E) |= 0x4;   // hapus setelah pudar
+    assoc = nullptr;
 }
 
 DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
@@ -152,7 +162,7 @@ DECL_HOOKv(HudDraw) {
         nearWall = FindWall(*pos);
         if (tapped) {
             tapped = false;
-            if (inCover) { inCover = false; Stop(ped); }
+            if (inCover) { inCover = false; Stop(); }
             else inCover = nearWall;
         }
         if (inCover) {
@@ -163,9 +173,9 @@ DECL_HOOKv(HudDraw) {
             bool keluar = dy > batas * 2 && dy > abs(dx);
 
             if (keluar || hypotf(pos->x - spot.x, pos->y - spot.y) > 3.0f) {
-                inCover = false; Stop(ped);
+                inCover = false; Stop();
             } else if (aiming) {
-                Stop(ped);
+                Stop();
             } else {
                 const char* anim = GAYA "_IDLE";
                 int side = dx > batas ? 1 : dx < -batas ? -1 : 0;
@@ -184,30 +194,34 @@ DECL_HOOKv(HudDraw) {
             }
         }
     } else {
-        inCover = nearWall = animOn = false;
+        inCover = nearWall = false;
+        assoc = nullptr;
         tapped = false;
     }
 
-    CRGBA color = !ready ? CRGBA{ 220, 40, 40, 220 }
-                : inCover ? CRGBA{ 40, 200, 90, 220 }
+    CRGBA hijau = { 40, 200, 90, 220 }, merah = { 220, 40, 40, 220 };
+    CRGBA color = !ready ? merah
+                : inCover ? hijau
                 : nearWall ? CRGBA{ 0, 0, 0, 220 }
                            : CRGBA{ 0, 0, 0, 130 };
     CRect b = Button();
     DrawRect(b, color);
 
-    float u = rs->h * 0.04f;
-    if (!ready) {   // diagnosis fungsi yang hilang
-        void* cek[9] = { (void*)GetBlock, (void*)GetBlockIndex, (void*)RequestModel,
-                         (void*)LoadModels, (void*)GetAnim, (void*)BlendHier,
-                         (void*)BlendId, (void*)FindPlayerPed, (void*)LineOfSight };
-        for (int i = 0; i < 9; i++) {
+    if (!ready || !animOk) {
+        // !ready: GetBlock, GetAnim, BlendHier, LineOfSight
+        // animasi gagal: StreamOpen, StreamClose, LoadAnim, file ketemu
+        bool cek[4] = {
+            ready ? StreamOpen != nullptr : GetBlock != nullptr,
+            ready ? StreamClose != nullptr : GetAnim != nullptr,
+            ready ? LoadAnim != nullptr : BlendHier != nullptr,
+            ready ? fileAda : LineOfSight != nullptr
+        };
+        float u = rs->h * 0.04f;
+        for (int i = 0; i < 4; i++) {
             float x = b.left + i * u * 1.3f;
             CRect k = { x, b.bottom + u, x + u, b.bottom + u * 2.0f };
-            DrawRect(k, cek[i] ? CRGBA{ 40, 200, 90, 255 } : CRGBA{ 220, 40, 40, 255 });
+            DrawRect(k, cek[i] ? hijau : merah);
         }
-    } else if (!animOk) {   // satu kotak merah = animasi gagal dimuat
-        CRect k = { b.left, b.bottom + u, b.left + u, b.bottom + u * 2.0f };
-        DrawRect(k, CRGBA{ 220, 40, 40, 255 });
     }
 }
 
@@ -225,17 +239,15 @@ extern "C" void OnModLoad() {
     LOAD(GetTarget, "_ZN4CPad9GetTargetEv");
     LOAD(rs, "RsGlobal");
     LOAD(GetBlock, "_ZN12CAnimManager17GetAnimationBlockEPKc");
-    LOAD(GetBlockIndex, "_ZN12CAnimManager22GetAnimationBlockIndexEPKc");
-    LOAD(RequestModel, "_ZN10CStreaming12RequestModelEii");
-    LOAD(LoadModels, "_ZN10CStreaming22LoadAllRequestedModelsEb");
     LOAD(GetAnim, "_ZN12CAnimManager12GetAnimationEPKcPK10CAnimBlock");
     LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
-    LOAD(BlendId, "_ZN12CAnimManager14BlendAnimationEP7RpClumpijf");
+    LOAD(StreamOpen, "_Z12RwStreamOpen12RwStreamType18RwStreamAccessTypePKv");
+    LOAD(StreamClose, "_Z13RwStreamCloseP8RwStreamPv");
+    LOAD(LoadAnim, "_ZN12CAnimManager12LoadAnimFileEP8RwStreambPA32_c");
 
     void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
     void* touch = (void*)aml->GetSym(lib, "_Z14AND_TouchEventiiii");
-    ready = DrawRect && FindPlayerPed && LineOfSight && rs && GetBlock && GetBlockIndex &&
-            RequestModel && LoadModels && GetAnim && BlendHier && BlendId;
+    ready = DrawRect && FindPlayerPed && LineOfSight && rs && GetBlock && GetAnim && BlendHier;
 
     if (touch) HOOK(TouchEvent, touch);
     if (DrawRect && rs && hud) HOOK(HudDraw, hud);
