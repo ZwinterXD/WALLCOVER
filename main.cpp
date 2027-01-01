@@ -3,11 +3,12 @@
 #include <stdint.h>
 #include <string.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.19, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.20, gw)
 
-#define JARAK 0.52f        // nyandar: nembus = naikkan, melayang = turunkan
-#define JARAK_BIDIK 0.90f  // jarak dari tembok saat bidik
-#define LANGKAH 0.035f     // kecepatan geser kanan/kiri
+#define JARAK 0.65f        // nyandar: nembus = naikkan, melayang = turunkan
+#define JARAK_BIDIK 1.00f  // jarak dari tembok saat bidik
+#define LANGKAH 0.012f     // kecepatan badan geser
+#define KAKI 0.55f         // kecepatan langkah kaki
 #define LAJU 0.08f         // halusnya maju/mundur saat bidik
 
 struct CVector { float x, y, z; };
@@ -180,7 +181,7 @@ static void Update() {
     }
     Glide(pos, spot);
     Face(ped);
-    if (geser) Play(ped, "brs_cover", side > 0 ? "BGUN_L" : "BGUN_R", 1.3f);
+    if (geser) Play(ped, "brs_cover", side > 0 ? "BGUN_L" : "BGUN_R", KAKI);
     else Play(ped, "gangs", "leanIDLE", 1.0f);
     if (UpdateRwFrame) UpdateRwFrame(ped);
 }
