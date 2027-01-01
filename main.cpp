@@ -2,11 +2,12 @@
 #include <math.h>
 #include <stdint.h>
 
-MYMOD(net.gw.wallcover, WallCover, 0.16, gw)
+MYMOD(net.gw.wallcover, WallCover, 0.17, gw)
 
 #define GAYA "BGUN"       // BGUN / HGUN / MELEE
 #define JARAK 0.5f        // jarak dari tembok
-#define LAJU 0.07f        // kecepatan meluncur per frame
+#define LANGKAH 0.035f    // kecepatan geser kanan/kiri
+#define LAJU 0.12f        // kecepatan pindah saat bidik
 #define MAJU_BIDIK 2.5f   // maju dari tembok saat bidik
 
 struct CVector { float x, y, z; };
@@ -20,8 +21,6 @@ static void* (*FindPlayerPed)(int);
 static void* (*FindPlayerVehicle)(int, bool);
 static bool (*LineOfSight)(const CVector&, const CVector&, ColPoint&, void*&,
                            bool, bool, bool, bool, bool, bool, bool, bool);
-static void* (*GetPad)(int);
-static int (*GetTarget)(void*, bool);
 static RsGlobalT* rs;
 static void* (*GetBlock)(const char*);
 static int (*GetBlockIndex)(const char*);
@@ -29,11 +28,12 @@ static void (*RequestModel)(int, int);
 static void (*LoadModels)(bool);
 static void* (*GetAnim)(const char*, const void*);
 static void* (*BlendHier)(void*, void*, int, float);
+static void (*UpdateRwFrame)(void*);
 
-static bool ready = false, inCover = false, nearWall = false;
-static bool animOk = true, blokAda = false, membidik = false, sampai = false;
+static bool ready = false, inCover = false, nearWall = false, membidik = false;
+static bool sampai = false, animOk = true, kameraHook = false;
 static uint8_t* assoc = nullptr;
-static volatile bool tapped = false;
+static volatile bool tapped = false, bidik = false;
 static volatile int stickDX = 0;
 static int btnFinger = -1, stickFinger = -1, startX = 0, arah = 1;
 static CVector spot, cur, titikBidik;
@@ -124,7 +124,6 @@ static void Face(void* ped) {
 static void Play(void* ped, const char* name) {
     animOk = false;
     uint8_t* block = (uint8_t*)GetBlock("brs_cover");
-    blokAda = block != nullptr;
     if (!block || !GetBlockIndex || !RequestModel || !LoadModels) return;
     if (!block[0x10]) {
         int index = GetBlockIndex("brs_cover");
@@ -137,7 +136,10 @@ static void Play(void* ped, const char* name) {
     void* clump = *(void**)((uint8_t*)ped + 0x18);
     if (!anim || !clump) return;
     assoc = (uint8_t*)BlendHier(clump, anim, 2, 4.0f);
-    if (assoc) *(uint16_t*)(assoc + 0x2E) |= 0x3;
+    if (assoc) {
+        *(float*)(assoc + 0x24) = 1.3f;   // kecepatan langkah
+        *(uint16_t*)(assoc + 0x2E) |= 0x3;
+    }
     animOk = true;
 }
 
@@ -148,10 +150,80 @@ static void Stop() {
     assoc = nullptr;
 }
 
-static void Keluar() { inCover = membidik = false; Stop(); }
+static void Keluar() { inCover = membidik = false; bidik = false; Stop(); }
+
+static void Update() {
+    void* ped = FindPlayerPed(-1);
+    bool driving = FindPlayerVehicle && FindPlayerVehicle(-1, false);
+    if (!ped || driving) {
+        inCover = nearWall = membidik = false;
+        bidik = false; tapped = false;
+        assoc = nullptr;
+        return;
+    }
+    CVector* pos = Position(ped);
+    nearWall = FindWall(*pos);
+
+    if (tapped) {
+        tapped = false;
+        if (inCover) Keluar();
+        else if (nearWall) { inCover = true; bidik = false; cur = *pos; }
+    }
+    if (inCover && !membidik && hypotf(pos->x - cur.x, pos->y - cur.y) > 3.0f) Keluar();
+    if (!inCover) return;
+
+    if (bidik) {
+        if (!membidik) {
+            membidik = true;
+            sampai = false;
+            cur = *pos;
+            titikBidik = Peek(pos->z);
+            Stop();
+        }
+        if (!sampai) {
+            sampai = Glide(pos, titikBidik);
+            if (UpdateRwFrame) UpdateRwFrame(ped);
+        }
+        return;
+    }
+
+    if (membidik) { membidik = false; cur = *pos; }
+    int dx = stickDX, batas = rs->h / 20;
+    int side = dx > batas ? 1 : dx < -batas ? -1 : 0;
+    bool geser = false;
+    if (side) {
+        arah = side;
+        CVector next = { spot.x - nY * side * LANGKAH, spot.y + nX * side * LANGKAH, pos->z };
+        CVector hit; float x, y;
+        if (Probe(next, -nX, -nY, JARAK + 0.45f, hit, x, y)) {
+            // haluskan arah tembok supaya tidak getar
+            nX += (x - nX) * 0.2f; nY += (y - nY) * 0.2f;
+            float l = hypotf(nX, nY);
+            nX /= l; nY /= l;
+            float jarak = (next.x - hit.x) * x + (next.y - hit.y) * y;
+            spot = { next.x + x * (JARAK - jarak), next.y + y * (JARAK - jarak), pos->z };
+            geser = true;
+        }
+    }
+    float gx = spot.x - cur.x, gy = spot.y - cur.y;
+    const char* anim = GAYA "_IDLE";
+    if (geser) anim = side > 0 ? GAYA "_L" : GAYA "_R";
+    else if (hypotf(gx, gy) > 0.15f)
+        anim = (gx * -nY + gy * nX) >= 0 ? GAYA "_L" : GAYA "_R";
+    Glide(pos, spot);
+    Face(ped);
+    Play(ped, anim);
+    if (UpdateRwFrame) UpdateRwFrame(ped);
+}
 
 DECL_HOOK(int16_t, WalkX, void* pad) { return inCover ? 0 : WalkX(pad); }
 DECL_HOOK(int16_t, WalkY, void* pad) { return inCover ? 0 : WalkY(pad); }
+
+// posisi diubah sebelum kamera diproses
+DECL_HOOKv(CamProcess, void* cam) {
+    if (ready) Update();
+    CamProcess(cam);
+}
 
 DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
     if (ready) {
@@ -162,6 +234,9 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
                 tapped = true;
                 return;
             }
+            // tombol bidik: tekan = bidik, tekan lagi = batal
+            if (inCover && x > rs->w * 0.90f && y > rs->h * 0.61f && y < rs->h * 0.77f)
+                bidik = !bidik;
             if (x < rs->w * 0.4f && y > rs->h * 0.4f) { stickFinger = finger; startX = x; }
         }
         if (finger == btnFinger && type != 2) {
@@ -178,61 +253,7 @@ DECL_HOOKv(TouchEvent, int type, int finger, int x, int y) {
 
 DECL_HOOKv(HudDraw) {
     HudDraw();
-    void* ped = FindPlayerPed ? FindPlayerPed(-1) : nullptr;
-    bool driving = FindPlayerVehicle && FindPlayerVehicle(-1, false);
-    bool aiming = false;
-
-    if (ready && ped && !driving) {
-        CVector* pos = Position(ped);
-        nearWall = FindWall(*pos);
-        void* pad = GetPad ? GetPad(0) : nullptr;
-        aiming = pad && GetTarget && GetTarget(pad, false);
-
-        if (tapped) {
-            tapped = false;
-            if (inCover) Keluar();
-            else if (nearWall) { inCover = true; cur = *pos; }
-        }
-        if (inCover && !membidik && hypotf(pos->x - cur.x, pos->y - cur.y) > 3.0f) Keluar();
-
-        if (inCover && aiming) {
-            if (!membidik) {
-                membidik = true;
-                sampai = false;
-                cur = *pos;
-                titikBidik = Peek(pos->z);
-                Stop();
-            }
-            if (!sampai) sampai = Glide(pos, titikBidik);
-        } else if (inCover) {
-            if (membidik) { membidik = false; cur = *pos; }
-            int dx = stickDX, batas = rs->h / 20;
-            int side = dx > batas ? 1 : dx < -batas ? -1 : 0;
-            bool geser = false;
-            if (side) {
-                arah = side;
-                CVector next = { spot.x - nY * side * 0.02f, spot.y + nX * side * 0.02f, pos->z };
-                CVector hit; float x, y;
-                if (Probe(next, -nX, -nY, JARAK + 0.45f, hit, x, y)) {
-                    nX = x; nY = y;
-                    spot = { hit.x + x * JARAK, hit.y + y * JARAK, pos->z };
-                    geser = true;
-                }
-            }
-            float gx = spot.x - cur.x, gy = spot.y - cur.y;
-            const char* anim = GAYA "_IDLE";
-            if (geser) anim = side > 0 ? GAYA "_L" : GAYA "_R";
-            else if (hypotf(gx, gy) > 0.1f)
-                anim = (gx * -nY + gy * nX) >= 0 ? GAYA "_L" : GAYA "_R";
-            Glide(pos, spot);
-            Face(ped);
-            Play(ped, anim);
-        }
-    } else {
-        inCover = nearWall = membidik = false;
-        assoc = nullptr;
-        tapped = false;
-    }
+    if (ready && !kameraHook) Update();
 
     CRGBA hijau = { 40, 200, 90, 220 }, merah = { 220, 40, 40, 220 };
     CRGBA color = !ready ? merah
@@ -243,13 +264,13 @@ DECL_HOOKv(HudDraw) {
     DrawRect(b, color);
 
     float u = rs->h * 0.04f;
-    if (aiming) {   // kotak biru = bidikan terdeteksi
+    if (bidik) {   // kotak biru = mode bidik
         CRect k = { b.right + u * 0.3f, b.top, b.right + u * 1.3f, b.top + u };
         DrawRect(k, CRGBA{ 40, 120, 255, 230 });
     }
-    if (!animOk) {  // merah = belum ada di gta3.img, hijau = ada tapi gagal
+    if (!animOk) {
         CRect k = { b.left, b.bottom + u, b.left + u, b.bottom + u * 2.0f };
-        DrawRect(k, blokAda ? hijau : merah);
+        DrawRect(k, merah);
     }
 }
 
@@ -263,9 +284,6 @@ extern "C" void OnModLoad() {
     LOAD(FindPlayerPed, "_Z13FindPlayerPedi");
     LOAD(FindPlayerVehicle, "_Z17FindPlayerVehicleib");
     LOAD(LineOfSight, "_ZN6CWorld18ProcessLineOfSightERK7CVectorS2_R9CColPointRP7CEntitybbbbbbbb");
-    LOAD(GetPad, "_ZN4CPad6GetPadEi");
-    LOAD(GetTarget, "_ZN4CPad9GetTargetEv");
-    if (!GetTarget) LOAD(GetTarget, "_ZN4CPad9GetTargetEb");
     LOAD(rs, "RsGlobal");
     LOAD(GetBlock, "_ZN12CAnimManager17GetAnimationBlockEPKc");
     LOAD(GetBlockIndex, "_ZN12CAnimManager22GetAnimationBlockIndexEPKc");
@@ -273,8 +291,10 @@ extern "C" void OnModLoad() {
     LOAD(LoadModels, "_ZN10CStreaming22LoadAllRequestedModelsEb");
     LOAD(GetAnim, "_ZN12CAnimManager12GetAnimationEPKcPK10CAnimBlock");
     LOAD(BlendHier, "_ZN12CAnimManager14BlendAnimationEP7RpClumpP19CAnimBlendHierarchyif");
+    LOAD(UpdateRwFrame, "_ZN7CEntity13UpdateRwFrameEv");
 
     void* hud = (void*)aml->GetSym(lib, "_ZN4CHud4DrawEv");
+    void* cam = (void*)aml->GetSym(lib, "_ZN7CCamera7ProcessEv");
     void* touch = (void*)aml->GetSym(lib, "_Z14AND_TouchEventiiii");
     void* wx = (void*)aml->GetSym(lib, "_ZN4CPad19GetPedWalkLeftRightEv");
     void* wy = (void*)aml->GetSym(lib, "_ZN4CPad16GetPedWalkUpDownEv");
@@ -282,6 +302,7 @@ extern "C" void OnModLoad() {
 
     if (wx) HOOK(WalkX, wx);
     if (wy) HOOK(WalkY, wy);
+    if (cam) { HOOK(CamProcess, cam); kameraHook = true; }
     if (touch) HOOK(TouchEvent, touch);
     if (DrawRect && rs && hud) HOOK(HudDraw, hud);
 }
